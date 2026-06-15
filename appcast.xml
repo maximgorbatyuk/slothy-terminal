@@ -30,6 +30,29 @@
     -->
 
     <item>
+      <title>Version 2026.3.19</title>
+      <pubDate>Mon, 15 Jun 2026 11:03:14 +0000</pubDate>
+      <sparkle:version>66</sparkle:version>
+      <sparkle:shortVersionString>2026.3.19</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <h2>What's New</h2>
+        <h3>Prompt editor</h3>
+        <ul>
+          <li>Editing a saved prompt now opens a larger, <strong>resizable</strong> window — drag its edges to whatever size suits the prompt</li>
+          <li>Prompt text is now edited in the same <strong>syntax-highlighting editor</strong> used elsewhere in the app, with line numbers, line wrapping, and Markdown highlighting, instead of a plain text box</li>
+          <li>The window was rearranged into two columns: <strong>Name</strong>, <strong>Description</strong>, and <strong>Tags</strong> on the left, the editor on the right, with the close button moved to the top-left</li>
+        </ul>
+      ]]></description>
+      <enclosure
+        url="https://github.com/maximgorbatyuk/slothy-terminal/releases/download/v2026.3.19/SlothyTerminal-2026.3.19.dmg"
+        type="application/octet-stream"
+        sparkle:edSignature="rxXlWd4ouvzgma6JfF9HvWRubfwKhCYhlSrur1pOhasIT/dG1baFAus28HfLJ2daD/bXeIWhX02Dl6Hto6dEAw=="
+        length="21728519"
+      />
+    </item>
+
+    <item>
       <title>Version 2026.3.18</title>
       <pubDate>Thu, 11 Jun 2026 11:20:04 +0000</pubDate>
       <sparkle:version>65</sparkle:version>

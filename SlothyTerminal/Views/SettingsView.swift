@@ -1,5 +1,7 @@
 import AppKit
 import OSLog
+import STTextView
+import STTextViewSwiftUI
 import SwiftUI
 
 /// Main settings view with sidebar navigation.
@@ -954,6 +956,20 @@ struct PromptEditorSheet: View {
   @State private var promptText: String = ""
   @State private var selectedTagIDs: Set<UUID> = []
 
+  /// Backing buffer for the syntax-highlighting editor. `promptText` stays
+  /// the source of truth for validation and saving; this mirrors it as an
+  /// `AttributedString` because STTextView's SwiftUI wrapper binds to one.
+  @State private var attributedText: AttributedString = AttributedString()
+
+  /// Created once at view init so the plugin exists before the `TextView`'s
+  /// `makeNSView` runs — the wrapper only consumes `plugins` there, so a
+  /// later assignment would never reach the text view. Markdown grammar and
+  /// the light theme are fixed for prompts, so no live re-language is needed.
+  @State private var highlightingPlugin = SyntaxHighlightingPlugin(
+    language: .markdown,
+    theme: .light
+  )
+
   /// Maximum allowed length for prompt text to stay within CLI argument limits.
   private let maxPromptLength = 10_000
 
@@ -965,116 +981,46 @@ struct PromptEditorSheet: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      /// Header.
-      HStack {
-        Text(prompt == nil ? "New Prompt" : "Edit Prompt")
-          .appFont(.headline)
-
-        Spacer()
-
-        Button {
-          dismiss()
-        } label: {
-          Image(systemName: "xmark.circle.fill")
-            .appFont(size: 20)
-            .foregroundColor(.secondary)
-        }
-        .buttonStyle(.plain)
-      }
-      .padding(20)
+      header
 
       Divider()
 
-      /// Form fields.
-      VStack(alignment: .leading, spacing: 16) {
-        VStack(alignment: .leading, spacing: 6) {
-          Text("Name")
-            .appFont(size: 11, weight: .semibold)
-            .foregroundColor(.secondary)
+      HStack(alignment: .top, spacing: 0) {
+        metadataColumn
+          .frame(width: 300)
+          .frame(maxHeight: .infinity)
+          .padding(20)
 
-          TextField("e.g. Code Reviewer", text: $name)
-            .textFieldStyle(.roundedBorder)
-        }
+        Divider()
 
-        VStack(alignment: .leading, spacing: 6) {
-          Text("Description (optional)")
-            .appFont(size: 11, weight: .semibold)
-            .foregroundColor(.secondary)
-
-          TextField("Brief description of this prompt", text: $promptDescription)
-            .textFieldStyle(.roundedBorder)
-        }
-
-        if !availableTags.isEmpty {
-          VStack(alignment: .leading, spacing: 6) {
-            Text("Tags")
-              .appFont(size: 11, weight: .semibold)
-              .foregroundColor(.secondary)
-
-            ScrollView {
-              VStack(alignment: .leading, spacing: 6) {
-                ForEach(sortedAvailableTags) { tag in
-                  Toggle(isOn: tagBinding(for: tag.id)) {
-                    Text(tag.name)
-                      .appFont(size: 12)
-                  }
-                  .toggleStyle(.checkbox)
-                }
-              }
-            }
-            .frame(maxWidth: .infinity, maxHeight: 110)
-            .padding(10)
-            .background(appCardColor)
-            .cornerRadius(6)
-          }
-        }
-
-        VStack(alignment: .leading, spacing: 6) {
-          Text("Prompt Text")
-            .appFont(size: 11, weight: .semibold)
-            .foregroundColor(.secondary)
-
-          TextEditor(text: $promptText)
-            .appFont(size: 12, design: .monospaced)
-            .frame(maxHeight: .infinity)
-            .scrollContentBackground(.hidden)
-            .padding(8)
-            .background(appCardColor)
-            .cornerRadius(6)
-
-          HStack {
-            Spacer()
-
-            Text("\(promptText.count) / \(maxPromptLength)")
-              .appFont(size: 10)
-              .foregroundColor(promptText.count > maxPromptLength ? .red : .secondary)
-          }
-        }
+        editorColumn
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .padding(20)
       }
-      .padding(20)
 
       Divider()
 
-      /// Footer with action buttons.
-      HStack {
-        AppButton("Cancel") {
-          dismiss()
-        }
-        .keyboardShortcut(.escape)
-
-        Spacer()
-
-        AppButton("Save") {
-          save()
-        }
-        .buttonStyle(.borderedProminent)
-        .disabled(!isValid)
-        .keyboardShortcut(.return, modifiers: .command)
-      }
-      .padding(16)
+      footer
     }
-    .frame(width: 450, height: 450)
+    /// `maxWidth`/`maxHeight` are `.infinity` so the content always fills the
+    /// resized window edge to edge — a finite cap would leave the bare sheet
+    /// window backing showing on the sides once dragged wider than the cap.
+    /// The drag bounds are enforced on the window frame instead.
+    .frame(
+      minWidth: 720,
+      idealWidth: 880,
+      maxWidth: .infinity,
+      minHeight: 480,
+      idealHeight: 560,
+      maxHeight: .infinity
+    )
     .background(appBackgroundColor)
+    .background(
+      ResizableSheetConfigurator(
+        minSize: NSSize(width: 720, height: 480),
+        maxSize: NSSize(width: 1200, height: 900)
+      )
+    )
     .onAppear {
       if let prompt {
         name = prompt.name
@@ -1082,7 +1028,157 @@ struct PromptEditorSheet: View {
         promptText = prompt.promptText
         selectedTagIDs = Set(prompt.tagIDs)
       }
+
+      attributedText = makeAttributedString(text: promptText, font: editorNSFont)
     }
+    .onChange(of: attributedText) { _, newValue in
+      promptText = String(newValue.characters)
+    }
+  }
+
+  /// Header with the close button (left) and the title.
+  private var header: some View {
+    HStack(spacing: 12) {
+      Button {
+        dismiss()
+      } label: {
+        Image(systemName: "xmark.circle.fill")
+          .appFont(size: 20)
+          .foregroundColor(.secondary)
+      }
+      .buttonStyle(.plain)
+
+      Text(prompt == nil ? "New Prompt" : "Edit Prompt")
+        .appFont(.headline)
+
+      Spacer()
+    }
+    .padding(20)
+  }
+
+  /// Left column: the syntax-highlighting prompt editor with a length counter.
+  @ViewBuilder
+  private var editorColumn: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text("Prompt Text")
+        .appFont(size: 11, weight: .semibold)
+        .foregroundColor(.secondary)
+
+      /// `selection: .constant(nil)` mirrors `EditorTabView` — STTextView's
+      /// wrapper otherwise re-pushes the buffer on every click, flashing the
+      /// syntax colors off and back on.
+      TextView(
+        text: $attributedText,
+        selection: .constant(nil),
+        options: [.showLineNumbers, .highlightSelectedLine, .wrapLines],
+        plugins: [highlightingPlugin]
+      )
+      .textViewFont(editorNSFont)
+      .background(Color(EditorTheme.light.background))
+      .environment(\.colorScheme, EditorTheme.light.colorScheme)
+      .clipped()
+      .cornerRadius(6)
+      .overlay(
+        RoundedRectangle(cornerRadius: 6)
+          .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1)
+      )
+
+      HStack {
+        Spacer()
+
+        Text("\(promptText.count) / \(maxPromptLength)")
+          .appFont(size: 10)
+          .foregroundColor(promptText.count > maxPromptLength ? .red : .secondary)
+      }
+    }
+  }
+
+  /// Right column: name, description, and tag selection.
+  @ViewBuilder
+  private var metadataColumn: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Name")
+          .appFont(size: 11, weight: .semibold)
+          .foregroundColor(.secondary)
+
+        TextField("e.g. Code Reviewer", text: $name)
+          .textFieldStyle(.roundedBorder)
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Description (optional)")
+          .appFont(size: 11, weight: .semibold)
+          .foregroundColor(.secondary)
+
+        TextField("Brief description of this prompt", text: $promptDescription)
+          .textFieldStyle(.roundedBorder)
+      }
+
+      if !availableTags.isEmpty {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Tags")
+            .appFont(size: 11, weight: .semibold)
+            .foregroundColor(.secondary)
+
+          ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+              ForEach(sortedAvailableTags) { tag in
+                Toggle(isOn: tagBinding(for: tag.id)) {
+                  Text(tag.name)
+                    .appFont(size: 12)
+                }
+                .toggleStyle(.checkbox)
+              }
+            }
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .padding(10)
+          .background(appCardColor)
+          .cornerRadius(6)
+        }
+      } else {
+        Spacer()
+      }
+    }
+  }
+
+  /// Footer with the Cancel and Save buttons.
+  private var footer: some View {
+    HStack {
+      AppButton("Cancel") {
+        dismiss()
+      }
+      .keyboardShortcut(.escape)
+
+      Spacer()
+
+      AppButton("Save") {
+        save()
+      }
+      .buttonStyle(.borderedProminent)
+      .disabled(!isValid)
+      .keyboardShortcut(.return, modifiers: .command)
+    }
+    .padding(16)
+  }
+
+  /// Resolves the user-configured editor font, falling back to the platform
+  /// monospaced system font when the named family is not installed.
+  private var editorNSFont: NSFont {
+    let config = ConfigManager.shared.config
+    return NSFont(name: config.editorFontName, size: config.editorFontSize)
+      ?? NSFont.monospacedSystemFont(ofSize: config.editorFontSize, weight: .regular)
+  }
+
+  /// Bakes the editor font into the buffer so STTextView's binding round-trip
+  /// preserves it instead of falling back to the layout manager's default.
+  private func makeAttributedString(text: String, font: NSFont) -> AttributedString {
+    let mutable = NSMutableAttributedString(
+      string: text,
+      attributes: [.font: font]
+    )
+    return AttributedString(mutable)
   }
 
   private var sortedAvailableTags: [PromptTag] {
@@ -1129,6 +1225,41 @@ struct PromptEditorSheet: View {
         }
       }
     )
+  }
+}
+
+/// Makes the hosting sheet window user-resizable. SwiftUI sheets default to a
+/// fixed size on macOS, so a `.frame(min…max…)` range alone never adds drag
+/// handles — the window's style mask must include `.resizable`. Bounds are set
+/// on the window frame (`minSize`/`maxSize`) because live drag-resize honors
+/// those, whereas `contentMaxSize` gets reset by SwiftUI's hosting view.
+private struct ResizableSheetConfigurator: NSViewRepresentable {
+  let minSize: NSSize
+  let maxSize: NSSize
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView()
+    configureWindow(for: view)
+    return view
+  }
+
+  func updateNSView(_ nsView: NSView, context: Context) {
+    configureWindow(for: nsView)
+  }
+
+  /// The view isn't in the window hierarchy yet when `makeNSView` runs, so the
+  /// window lookup is deferred to the next runloop tick.
+  private func configureWindow(for view: NSView) {
+    DispatchQueue.main.async {
+      guard let window = view.window
+      else {
+        return
+      }
+
+      window.styleMask.insert(.resizable)
+      window.minSize = minSize
+      window.maxSize = maxSize
+    }
   }
 }
 
