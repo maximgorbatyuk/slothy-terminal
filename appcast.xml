@@ -32,7 +32,7 @@
     <item>
       <title>Version 2027.1.1</title>
       <pubDate>Thu, 03 Dec 2026 06:23:45 +0000</pubDate>
-      <sparkle:version>BUILD_NUMBER</sparkle:version>
+      <sparkle:version>67</sparkle:version>
       <sparkle:shortVersionString>2027.1.1</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
       <description><![CDATA[
@@ -46,8 +46,8 @@
       <enclosure
         url="https://github.com/maximgorbatyuk/slothy-terminal/releases/download/v2027.1.1/SlothyTerminal-2027.1.1.dmg"
         type="application/octet-stream"
-        sparkle:edSignature="SIGNATURE_HERE"
-        length="FILE_SIZE_IN_BYTES"
+        sparkle:edSignature="bUPL8PykYfTzCLlVf0Rqi9d47pMWLKlyw6CzErGkXQge1Q1iSj3Je1ILZYiJlvFqYDY6w7IMMyihrG90BkPpBQ=="
+        length="5934039"
       />
     </item>
 
