@@ -22,13 +22,6 @@ TEAM_ID="${TEAM_ID:-EKKL63HDHJ}"
 
 header "$APP_NAME Release Build — $VERSION (team $TEAM_ID)"
 
-# Ensure GhosttyKit binary dependency is present.
-if [ ! -d "GhosttyKit.xcframework" ]; then
-  err "GhosttyKit.xcframework not found in project root."
-  info "This release requires libghostty binaries to be available before archiving."
-  exit 1
-fi
-
 # Check if credentials are stored
 if ! xcrun notarytool history --keychain-profile "$KEYCHAIN_PROFILE" &>/dev/null; then
   warn "Notarization credentials not found."
@@ -63,10 +56,7 @@ step "[1/8] Cleaning previous build"
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 
-# Archive
-# GhosttyKit.xcframework is built for arm64 only (via -Dxcframework-target=native).
-# Restrict the archive to arm64 to match. macOS 15.0+ runs on Apple Silicon
-# (or Rosetta 2), so x86_64 is not needed.
+# Continue distributing the Apple Silicon app.
 step "[2/8] Creating archive (arm64)"
 xcodebuild -scheme "$APP_NAME" \
   -configuration Release \

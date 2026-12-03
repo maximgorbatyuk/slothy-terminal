@@ -4,7 +4,7 @@
 
 - [x] STF-1. Show a list of app to open in the current folder. Apps: Ghosty, Cursor, Antigravity, VSCode, iTerm, etc. The applization should find apps by itself.
 - [x] STF-2. The app should show files and folders in the current folder. Subfolders should be shown in a tree view.
-- [x] STF-3. Use Ghostty terminal to run commands. Terminal rendering is powered by libghostty (Metal-accelerated) via `GhosttyApp` singleton and `GhosttySurfaceView`.
+- [x] Run commands in native macOS PTYs with libghostty-vt emulation and AppKit rendering.
 - [x] STF-4. Show current Git branch in left corner of the bottom line. If there is no git branch, show nothing.
 - [ ] STF-5. Fetch claude usage stats on the background and show it on the sidebar.
 - [ ] STF-6. Add Custom UI for Claude as tab option (claude-custom-ui.md)

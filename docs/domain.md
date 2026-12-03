@@ -15,7 +15,7 @@ A named container that groups tabs under a single root directory.
 
 A single session inside a workspace. Three shapes exist (`TabMode`: `.terminal` / `.git` / `.editor`):
 
-- **Terminal mode** — runs an external process (claude / opencode / shell) inside a libghostty surface.
+- **Terminal mode** — runs Claude, OpenCode, or a shell in a Darwin PTY. The AppKit surface displays that session's libghostty-vt state.
 - **Git mode** — pure SwiftUI Git client, no PTY, no agent. Has no `agentType`.
 - **Editor mode** — pure SwiftUI file editor (STTextView + tree-sitter), no PTY, no agent. Has no `agentType`. Carries a `fileURL` (required) and an `isDirty` flag.
 
@@ -51,13 +51,13 @@ The factory (`AgentFactory`) is the only place that constructs concrete agents.
 
 1. User picks an agent + directory on the startup page (or via Finder Services / a saved prompt / `Cmd+T`).
 2. `AppState` constructs a `Tab` and appends it to the active workspace.
-3. `TerminalView` builds the launch environment, asks the agent for its command and args, and creates a libghostty surface configured for that PTY.
+3. `TerminalView` builds the launch environment, asks the agent for its command and arguments, and creates a `GhosttySurfaceView`. The view connects its `TerminalVT` state to the child started by `TerminalPTY`.
 4. The surface registers itself with `TerminalSurfaceRegistry` so the injection orchestrator can find it by tab id.
-5. On tab close, the surface is destroyed and the registry entry removed.
+5. On tab close, the surface closes the PTY session, releases the VT state, and unregisters.
 
 ## Editor tab (`Models/Tab.swift` mode `.editor`, `Views/Editor/`, `Services/FileEditorService.swift`)
 
-The editor is a separate `TabMode` with no PTY, no agent, and no Ghostty surface. It is opened by:
+The editor is a separate `TabMode` for file editing. It is opened by:
 
 - Double-clicking a file in the *Files* sidebar (`SidebarView.FileItemRow` → `AppState.openFileInEditor`).
 - File menu → *Open…* once a file is picked (where applicable).

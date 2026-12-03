@@ -5,8 +5,8 @@
 > Read this block before doing anything else in this repository.
 >
 > 1. **This is a native macOS SwiftUI app.** Targets are: SPM library + tests (`Package.swift`) and the Xcode app target (`SlothyTerminal.xcodeproj`). The two are not interchangeable. See `docs/testing.md`.
-> 2. **`Package.swift` uses an explicit `sources:` list for `SlothyTerminalLib`.** New non-UI Swift files must be added there manually or `swift build` / `swift test` will silently miss them. UI / `Views/` / Sparkle / GhosttyKit-dependent files must stay out of that list. See `docs/gotchas.md`.
-> 3. **`GhosttyKit.xcframework` is gitignored and must be built from the Ghostty source.** A fresh clone cannot be built in Xcode until you produce it. See `docs/release.md` § *Updating Embedded Libghostty*.
+> 2. **`Package.swift` uses an explicit `sources:` list for `SlothyTerminalLib`.** Add SwiftPM-compatible core files there for `swift build` and `swift test` coverage. Keep `Views/`, `Terminal/`, and Sparkle integrations in the Xcode target. See `docs/gotchas.md`.
+> 3. **Xcode downloads the official libghostty-vt XCFramework.** Update the version and checksum in `Vendor/GhosttyVt/Package.swift` using the verification steps in `docs/release.md`.
 > 4. **Do not use git worktrees for implementing features in this repo.** This is a hard project rule.
 > 5. **Do not commit secrets.** `.env` (Apple notarization credentials, app-specific password) is gitignored. Sparkle EdDSA private key is not in the repo.
 > 6. **Terminal sessions must set `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`.** Without these, shells launched from the spawned PTY mishandle escape sequences. The four agent classes that spawn processes all set these.
@@ -26,7 +26,7 @@ SlothyTerminal is a native macOS terminal application (Swift/SwiftUI) for AI cod
 
 - Architecture and module layout: `docs/architecture.md`.
 - Domain concepts (Workspace, Tab, Injection, lifecycle): `docs/domain.md`.
-- External processes, the GhosttyKit C boundary, Sparkle appcast: `docs/interactions.md`.
+- External processes, the libghostty-vt C boundary, Sparkle appcast: `docs/interactions.md`.
 - Auth (Keychain, notarization, Sparkle signing): `docs/authentication.md`.
 - Test layout, what's covered, what isn't: `docs/testing.md`.
 - Known traps and unresolved behaviour: `docs/gotchas.md` and `KNOWN_ISSUES.md`.
@@ -85,7 +85,7 @@ Re-read this section before opening a PR.
 
 ## Dependencies
 
-- **GhosttyKit** (xcframework) — terminal emulation, PTY, and rendering via libghostty. Built from the Ghostty source, gitignored. See `docs/release.md` § *Updating Embedded Libghostty*.
+- **GhosttyVt** — terminal emulation and input encoding through the official static XCFramework. The app owns Darwin PTY and AppKit rendering.
 - **Sparkle** — auto-updates. Pinned in `SlothyTerminal.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`.
 
 ## Xcode project convention
@@ -93,8 +93,7 @@ Re-read this section before opening a PR.
 The Xcode project uses `PBXFileSystemSynchronizedRootGroup` — it auto-discovers source files from the filesystem. **No manual `.pbxproj` edits are needed** when adding new Swift files. Only `Package.swift` requires a manual `sources:` list update for new SPM-covered non-UI files.
 
 - If new code is intended to be part of the SPM-covered core and is SPM-compatible, add it to `Package.swift` so it stays covered by `swift build` and `swift test`.
-- If new code depends on the Ghostty/AppKit terminal runtime, or is otherwise app-only, keep it Xcode-only.
-- Concrete Xcode-only examples: `Terminal/GhosttyApp.swift`, `Terminal/GhosttySurfaceView.swift`, files under `Views/`, and app-only integrations such as `Services/UpdateManager.swift`.
+- Keep the AppKit terminal runtime and its PTY C bridge under `Terminal/` in the Xcode target. The root SwiftPM manifest excludes the whole directory.
 
 ## Terminal environment variables
 
@@ -107,8 +106,8 @@ Set in: `TerminalView.makeLaunchEnvironment()`, `TerminalAgent.environmentVariab
 - Push, force-push, or run `./scripts/release.sh`.
 - Edit `appcast.xml` directly outside the release flow.
 - Change `Info.plist`'s `SUPublicEDKey` or `SUFeedURL`.
-- Modify `GhosttyKit.xcframework` contents.
-- Add UI / Sparkle / GhosttyKit-dependent files to the `Package.swift` `sources:` list.
+- Modify the contents of the downloaded GhosttyVt XCFramework.
+- Add UI, Sparkle, or app terminal runtime files to the root `Package.swift` `sources:` list.
 - Replace the live `SyntaxHighlightingPlugin` instance on an editor tab. The STTextView plugin API is add-only and the SwiftUI wrapper only consumes the `plugins` array in `makeNSView`. Mutate the existing instance via `Coordinator.updateLanguage(_:)` / `updateTheme(_:)`.
 
 ## Keep docs in sync with code
