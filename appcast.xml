@@ -30,6 +30,28 @@
     -->
 
     <item>
+      <title>Version 2027.1.1</title>
+      <pubDate>Thu, 03 Dec 2026 06:23:45 +0000</pubDate>
+      <sparkle:version>BUILD_NUMBER</sparkle:version>
+      <sparkle:shortVersionString>2027.1.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <h2>What's New</h2>
+        <ul>
+          <li>Shell, Claude CLI, and OpenCode tabs now use Ghostty’s public terminal emulation library.</li>
+          <li>Choose your terminal font and size in SlothyTerminal’s Appearance settings.</li>
+          <li>Ghostty configuration, custom shaders, Kitty images, and OSC 52 clipboard reads are currently unavailable.</li>
+        </ul>
+      ]]></description>
+      <enclosure
+        url="https://github.com/maximgorbatyuk/slothy-terminal/releases/download/v2027.1.1/SlothyTerminal-2027.1.1.dmg"
+        type="application/octet-stream"
+        sparkle:edSignature="SIGNATURE_HERE"
+        length="FILE_SIZE_IN_BYTES"
+      />
+    </item>
+
+    <item>
       <title>Version 2026.3.19</title>
       <pubDate>Mon, 15 Jun 2026 11:03:14 +0000</pubDate>
       <sparkle:version>66</sparkle:version>
