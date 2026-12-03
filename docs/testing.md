@@ -8,11 +8,11 @@ There are two build systems in this repo and only one of them runs tests. Unders
 |---|---|---|
 | Runs the app? | No. | Yes — this is what users get. |
 | Has tests? | Yes — `SlothyTerminalTests/`. | No — none configured. |
-| Links GhosttyKit? | No. | Yes. |
+| Links GhosttyVt? | No. | Yes, through `Vendor/GhosttyVt`. |
 | Links Sparkle? | No (excluded in `Package.swift`). | Yes. |
 | Discovers source files? | No — uses an explicit `sources:` list for the library target. | Yes — `PBXFileSystemSynchronizedRootGroup` auto-discovers. |
 | Discovers test files? | Yes — the test target has no manual list. | n/a |
-| Required for CI? | Yes — `.github/workflows/ci.yml`. | No — `GhosttyKit.xcframework` is not committed, so CI cannot build the app target. |
+| Required for CI? | Yes — `.github/workflows/ci.yml`. | Validate locally for app-only changes. |
 
 ## Running the suite
 
@@ -44,7 +44,7 @@ This catches missing imports, misuse of AppKit symbols, and broken `Views/` refe
 **Not covered by `swift test`:**
 
 - Anything under `Views/` (SwiftUI views, modifiers, sidebars, settings panels), including `Views/Editor/` — STTextView, tree-sitter highlighting, and the file menu wiring are exercised manually only.
-- `Terminal/GhosttyApp.swift`, `Terminal/GhosttySurfaceView.swift` — depend on the GhosttyKit binary.
+- `Terminal/` — AppKit surface, renderer, libghostty-vt session, and the Darwin PTY adapter.
 - `Services/UpdateManager.swift`, `Services/ExternalAppManager.swift`, `Services/DirectoryTreeManager.swift`, `Services/FinderServicesProvider.swift` — AppKit-bound or Sparkle-bound.
 
 If you change one of these, an Xcode build is the only check available without manual exercise.
@@ -62,7 +62,7 @@ There is no shared fixture or test container. Tests are unit-level; nothing spin
 
 `Package.swift` uses an **explicit `sources:` list** for `SlothyTerminalLib`. A new file under `Services/`, `Models/`, `Agents/`, or `Injection/` will not be picked up by `swift test` until you add it to that list manually. Forgetting this is the single most common reason tests pass locally but the new code is not actually exercised.
 
-Conversely, do not add files that depend on `SwiftUI`-specific environment, `AppKit`, `Sparkle`, or GhosttyKit C symbols to the `sources:` list — `swift build` will fail because those dependencies are intentionally absent from the SPM target.
+Keep files that depend on SwiftUI environment, AppKit, Sparkle, or the GhosttyVt module in the Xcode target.
 
 ## CI
 
@@ -77,4 +77,9 @@ CI does not lint Swift style, run the Xcode build, or sign anything.
 
 ## Manual smoke test
 
-When changes touch the libghostty boundary, `Views/`, or anything Sparkle-bound, a manual smoke test is unavoidable. The minimum checklist (from `docs/release.md` § *Smoke test*) is: open a terminal tab, type and submit a command, switch input methods and confirm IME, scroll, copy/paste, open a Claude tab, close a tab, resize the window.
+When changing the terminal runtime, build the Xcode app from a clean checkout so dependency resolution fetches the pinned GhosttyVt artifact. Verify the following on macOS:
+
+- Open a terminal tab in a workspace. Confirm the working directory, command input and output, and tab title update.
+- Use a full-screen program such as `vim`. Resize, split, and switch tabs, and verify the displayed view and PTY stay in sync.
+- Exercise IME composition, scrollback, selection, and clipboard paste. Include a shell or program using bracketed paste.
+- Open Claude and OpenCode tabs when the corresponding CLIs are installed. Verify interactive input, interrupt a running command, and close a tab while its child is printing output.

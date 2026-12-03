@@ -35,8 +35,7 @@ let package = Package(
         "Services/ExternalAppManager.swift",
         "Services/DirectoryTreeManager.swift",
         "Services/FinderServicesProvider.swift",
-        "Terminal/GhosttyApp.swift",
-        "Terminal/GhosttySurfaceView.swift"
+        "Terminal"
       ],
       sources: [
         "Services/RecentFoldersManager.swift",

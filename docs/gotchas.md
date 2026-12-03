@@ -8,11 +8,11 @@ Traps and surprising behaviour that have already burned someone, listed so you d
 
 The `SlothyTerminalLib` target enumerates every covered file by hand. A new file in `Services/` or `Models/` is invisible to `swift build` and `swift test` until you add it. The file will compile fine in Xcode (which auto-discovers), giving the impression that everything works — but CI, which only runs SPM, will neither build nor test it.
 
-The exclude list mirrors this: anything Sparkle-, AppKit-, or GhosttyKit-bound must stay out of the `sources:` list and (where it lives in a covered subdirectory) appear in the `exclude:` list. See `Package.swift`.
+Keep Sparkle, AppKit, and the `Terminal/` runtime out of the core `sources:` list. Use the `exclude:` list for app-only files within the library target's directory. See `Package.swift`.
 
-### `GhosttyKit.xcframework` is not committed
+### GhosttyVt is an Xcode-only dependency
 
-A fresh clone cannot open and build the Xcode target. You must build the xcframework from the Ghostty source first. See `docs/release.md` § *Updating Embedded Libghostty*. The xcframework is gitignored on purpose — it is large and built per Ghostty release.
+Xcode fetches the official binary pinned in `Vendor/GhosttyVt/Package.swift`. If package resolution fails, check the pinned URL and checksum against the signed catalog before retrying. The root SwiftPM suite builds independently of this artifact.
 
 ### Xcode project uses `PBXFileSystemSynchronizedRootGroup`
 
@@ -32,9 +32,9 @@ Adding a Swift file under `SlothyTerminal/` requires no `.pbxproj` edits. Conver
 
 Terminal sessions **must** set `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=SlothyTerminal`, `TERM_PROGRAM_VERSION` before spawning the PTY. Without these, shells launched from the spawned process mishandle escape sequences (cursor, colours, line clearing). The four spawn paths that must set them: `Views/TerminalView.makeLaunchEnvironment()`, `Agents/TerminalAgent.environmentVariables`, `Agents/ClaudeAgent.environmentVariables`, `Agents/OpenCodeAgent.environmentVariables`.
 
-### `sizeDidChange` must only be called from `layout()`
+### PTY resize and VT resize must use the same grid
 
-In `Terminal/GhosttySurfaceView.swift`, the libghostty `sizeDidChange` API is sensitive to extra calls during surface creation. Calling it from `createSurface`, `viewDidMoveToWindow`, or `setFrameSize` will duplicate the prompt on startup. Only `layout()` is allowed to call it.
+The child process formats output using the PTY dimensions. Keep those dimensions in sync with the VT grid when an AppKit surface resizes so full-screen programs redraw into the same number of rows and columns.
 
 ### Claude / OpenCode tabs need a shell host
 

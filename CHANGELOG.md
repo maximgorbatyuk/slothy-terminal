@@ -2,6 +2,15 @@
 
 All notable changes to SlothyTerminal will be documented in this file.
 
+## [2027.1.1] - 2026-12-03
+
+### Changed
+- **Terminal engine and build.** Shell, Claude CLI, and OpenCode tabs use the official libghostty-vt 1.0.2 library. SlothyTerminal manages the macOS pseudoterminal and draws terminal cells in AppKit. Xcode downloads the pinned XCFramework and verifies its SHA-256 during package resolution. Building from source requires Xcode and the package dependencies. (`Vendor/GhosttyVt/Package.swift`, `SlothyTerminal/Terminal/TerminalVT.swift`, `SlothyTerminal/Terminal/TerminalPTY.swift`, `SlothyTerminal/Terminal/TerminalRenderer.swift`)
+- **Terminal font and shell integration.** The terminal uses the font family and size selected in SlothyTerminal’s Appearance settings. Interactive zsh sessions report working-directory changes and command completion while retaining the user's shell startup files. (`SlothyTerminal/Views/TerminalView.swift`, `SlothyTerminal/Terminal/TerminalShellIntegration.swift`)
+
+### Notes
+- **Terminal compatibility.** This release omits Ghostty app configuration and keybindings, custom shaders, Kitty images, and OSC 52 clipboard reads. Text selection, system copy and paste, and OSC 52 text writes are available. (`SlothyTerminal/Terminal/GhosttySurfaceView.swift`, `SlothyTerminal/Terminal/TerminalVT.swift`, `README.md`)
+
 ## [2026.3.19] - 2026-06-15
 
 ### Added

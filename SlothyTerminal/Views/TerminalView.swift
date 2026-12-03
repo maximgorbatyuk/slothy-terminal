@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// SwiftUI wrapper for a GhosttySurfaceView (libghostty terminal surface).
+/// SwiftUI wrapper for the AppKit terminal view.
 struct GhosttyTerminalViewRepresentable: NSViewRepresentable {
   let workingDirectory: URL
   let command: String
@@ -16,6 +16,8 @@ struct GhosttyTerminalViewRepresentable: NSViewRepresentable {
 
   /// Whether this terminal tab is currently active/visible.
   var isActive: Bool = true
+  var terminalFontName: String
+  var terminalFontSize: CGFloat
 
   /// Callback when the current directory changes.
   var onDirectoryChanged: ((URL) -> Void)?
@@ -46,6 +48,7 @@ struct GhosttyTerminalViewRepresentable: NSViewRepresentable {
 
   func makeNSView(context: Context) -> GhosttySurfaceView {
     let surfaceView = GhosttySurfaceView()
+    surfaceView.setTerminalFont(name: terminalFontName, size: terminalFontSize)
     context.coordinator.surfaceView = surfaceView
     context.coordinator.tabId = tabId
 
@@ -82,23 +85,17 @@ struct GhosttyTerminalViewRepresentable: NSViewRepresentable {
 
   func updateNSView(_ nsView: GhosttySurfaceView, context: Context) {
     configureCallbacks(for: nsView)
+    nsView.setTerminalFont(name: terminalFontName, size: terminalFontSize)
 
     let wasActive = nsView.isTabActive
 
     /// Update tab-active state (has its own dedup guard).
     nsView.setTabActive(isActive)
 
-    /// Only send focus changes on actual tab transitions to avoid
-    /// redundant ghostty_surface_set_focus calls that can cause
-    /// the terminal to re-evaluate scroll position (scroll-to-top-then-bottom).
     if isActive != wasActive {
       nsView.setFocused(isActive)
 
-      /// When a tab becomes visible, SwiftUI expands its frame from zero
-      /// to full size but may not trigger NSView.layout(). Force a layout
-      /// pass so contentSize is refreshed and Ghostty receives the correct
-      /// pixel dimensions — otherwise TUI apps (opencode, codex) render
-      /// with a stale grid size, making text appear tiny.
+      /// A tab revealed by SwiftUI can still have a zero-sized frame until layout.
       if isActive {
         nsView.requestSurfaceMetricsRefresh()
       }
@@ -174,8 +171,8 @@ struct GhosttyTerminalViewRepresentable: NSViewRepresentable {
     env["USER"] = env["USER"] ?? NSUserName()
     env["SHELL"] = env["SHELL"] ?? "/bin/zsh"
 
-    env["TERM"] = env["TERM"] ?? "xterm-256color"
-    env["COLORTERM"] = env["COLORTERM"] ?? "truecolor"
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
     env["TERM_PROGRAM"] = "SlothyTerminal"
     env["TERM_PROGRAM_VERSION"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
 
@@ -194,6 +191,8 @@ struct GhosttyTerminalViewRepresentable: NSViewRepresentable {
 
 /// A standalone terminal view that manages its own process.
 struct StandaloneTerminalView: View {
+  private var configManager = ConfigManager.shared
+
   let workingDirectory: URL
   let command: String
   let arguments: [String]
@@ -244,6 +243,8 @@ struct StandaloneTerminalView: View {
       tabId: tabId,
       shouldAutoRunCommand: shouldAutoRunCommand,
       isActive: isActive,
+      terminalFontName: configManager.config.terminalFontName,
+      terminalFontSize: configManager.config.terminalFontSize,
       onDirectoryChanged: onDirectoryChanged,
       onCommandEntered: onCommandEntered,
       onCommandSubmitted: onCommandSubmitted,

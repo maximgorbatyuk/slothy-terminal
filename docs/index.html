@@ -13,7 +13,7 @@
   <!-- Open Graph -->
   <meta property="og:title" content="Slothy Terminal">
   <meta property="og:description"
-    content="Take it slow, ship it fast. GPU-accelerated macOS terminal for AI coding assistants with workspaces, prompts, a built-in Git client, and a syntax-highlighting file editor.">
+    content="A native macOS terminal for AI coding assistants with workspaces, prompts, a built-in Git client, and a syntax-highlighting file editor.">
   <meta property="og:image" content="assets/SlothyTerminalIcon.jpg">
   <meta property="og:type" content="website">
 
@@ -85,8 +85,8 @@
       <h1 class="hero-title">Slothy Terminal</h1>
       <p class="hero-tagline">Take it slow, ship it fast.</p>
       <p class="hero-description">
-        A GPU-accelerated macOS terminal for AI coding assistants.<br>
-        Powered by <a href="https://github.com/ghostty-org/ghostty" target="_blank" rel="noopener noreferrer" class="inline-link">libghostty</a> with Metal rendering,
+        A native macOS terminal for AI coding assistants.<br>
+        Powered by <a href="https://lib.ghostty.org/vt/index.html" target="_blank" rel="noopener noreferrer" class="inline-link">libghostty-vt</a> with AppKit rendering,
         workspace-aware tabs, automation sidebars, a built-in Git client, and a syntax-highlighting file editor.
       </p>
       <div class="hero-actions">
@@ -149,7 +149,6 @@
       <div class="features-grid">
         <div class="feature-card">
           <div class="feature-icon">
-            <!-- GPU/Metal chip icon -->
             <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
               <rect x="4" y="4" width="16" height="16" rx="2"></rect>
               <rect x="9" y="9" width="6" height="6"></rect>
@@ -163,11 +162,10 @@
               <line x1="1" y1="15" x2="4" y2="15"></line>
             </svg>
           </div>
-          <h3 class="feature-title">GPU-Accelerated Terminal</h3>
+          <h3 class="feature-title">Native Terminal</h3>
           <p class="feature-description">
-            Powered by <a href="https://github.com/ghostty-org/ghostty" target="_blank" rel="noopener noreferrer" class="inline-link">libghostty</a> with Metal rendering.
-            The same terminal engine behind the Ghostty terminal app, with full IME support
-            and native Ghostty config file compatibility.
+            Uses <a href="https://lib.ghostty.org/vt/index.html" target="_blank" rel="noopener noreferrer" class="inline-link">libghostty-vt</a>
+            for terminal emulation, with native input, scrollback, selection, and clipboard integration.
           </p>
         </div>
 
@@ -198,7 +196,7 @@
           <h3 class="feature-title">Claude CLI + OpenCode CLI Tabs</h3>
           <p class="feature-description">
             Run Claude CLI, OpenCode CLI, and plain shell sessions side-by-side in the same window —
-            each one a real PTY rendered by libghostty. Switch between tabs with
+            each one in its own macOS PTY. Switch between tabs with
             <code style="font-family: var(--font-mono); font-size: 0.85em;">Cmd+1</code>–<code style="font-family: var(--font-mono); font-size: 0.85em;">9</code>
             without breaking flow.
           </p>
@@ -372,8 +370,7 @@
             Build from Source
           </h3>
           <p class="install-card-description">
-            Requires Zig 0.14+ and Ghostty source to build
-            <code style="font-family: var(--font-mono); font-size: 0.85em;">GhosttyKit.xcframework</code>.
+            Xcode downloads the official libghostty-vt binary during the build.
             See the <a href="https://github.com/maximgorbatyuk/slothy-terminal#building-from-source" target="_blank"
               rel="noopener" style="color: var(--accent-primary);">README</a> for full instructions.
           </p>

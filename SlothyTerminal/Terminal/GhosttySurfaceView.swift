@@ -1,7 +1,5 @@
 import AppKit
-import Carbon.HIToolbox
-import GhosttyKit
-import QuartzCore
+import GhosttyVt
 import os
 
 enum TerminalSubmitGateDecision {
@@ -9,47 +7,41 @@ enum TerminalSubmitGateDecision {
   case block
 }
 
-/// NSView subclass that hosts a single libghostty terminal surface.
-/// Handles keyboard/mouse input, sizing, focus, and lifecycle.
-/// One instance per terminal tab.
-class GhosttySurfaceView: NSView, NSTextInputClient {
-  private struct SurfaceLaunchRequest {
+final class GhosttySurfaceView: NSView, NSTextInputClient {
+  private struct LaunchRequest {
     let command: String?
     let args: [String]
-    let workingDirectory: URL?
+    let directory: URL?
     let environment: [String: String]
   }
 
-  private(set) var surface: ghostty_surface_t?
-  private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "SlothyTerminal", category: "GhosttySurface")
-  private var pendingLaunchRequest: SurfaceLaunchRequest?
-  private var occlusionObserver: NSObjectProtocol?
-  private var screenChangeObserver: NSObjectProtocol?
-
-  /// Stored content size for surviving backing property changes.
-  /// Matches Ghostty upstream: computed property falls back to frame.size
-  /// so viewDidChangeBackingProperties always has a valid size, even
-  /// before the first layout() pass.
-  private var contentSizeBacking: NSSize?
-  private var contentSize: NSSize {
-    get { contentSizeBacking ?? frame.size }
-    set { contentSizeBacking = newValue }
+  private struct Grid: Equatable {
+    var columns: UInt16
+    var rows: UInt16
+    var cellWidth: UInt32
+    var cellHeight: UInt32
   }
 
-  /// When true, the next layout() with a valid frame will trigger a full
-  /// backing-property refresh (content scale + size). Set when a display
-  /// change or tab activation fires while the view has a zero-sized frame.
-  private var pendingSurfaceMetricsRefresh = false
-
-  /// Accumulated text from `insertText` during key interpretation.
+  private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "SlothyTerminal", category: "GhosttySurface")
+  private let renderer = TerminalRenderer()
+  private var launchRequest: LaunchRequest?
+  private var launchTask: Task<Void, Never>?
+  private var renderHoldTimeout: DispatchWorkItem?
+  private var vt: TerminalVT?
+  private var pty: TerminalPTY?
+  private var grid: Grid?
+  private var focused = false
+  private var terminalFont: (name: String?, size: CGFloat)?
+  private var selectionAnchor: Int?
+  private var selection: ClosedRange<Int>?
+  private var scrollRemainder: CGFloat = 0
+  private var lastTitle = ""
+  private var lastDirectory = ""
   private var keyTextAccumulator: [String]?
+  private var markedTextStorage = NSAttributedString()
+  private var markedRange_ = NSRange(location: NSNotFound, length: 0)
+  private var selectedRange_ = NSRange(location: 0, length: 0)
 
-  /// Whether we are in a marked-text (IME composing) state.
-  private var markedTextStorage: NSMutableAttributedString = NSMutableAttributedString()
-  private var markedRange_: NSRange = NSRange(location: NSNotFound, length: 0)
-  private var selectedRange_: NSRange = NSRange(location: 0, length: 0)
-
-  /// Callbacks for integration with Tab.
   var onTitleChanged: ((String) -> Void)?
   var onDirectoryChanged: ((URL) -> Void)?
   var onCommandEntered: (() -> Void)?
@@ -61,27 +53,27 @@ class GhosttySurfaceView: NSView, NSTextInputClient {
   var onMouseDown: (() -> Void)?
   var onSubmitGate: (() -> TerminalSubmitGateDecision)?
 
-  /// Set on each GHOSTTY_ACTION_RENDER, cleared by poller after reading.
   private(set) var hasNewRenderSinceLastRead = false
-
   private(set) var isTabActive = true
   private var lastViewportSnapshot = ""
   private var viewportSnapshotGeneration: UInt64 = 0
   private var activityDetectionWorkItem: DispatchWorkItem?
   private let activityDetectionGate = ActivityDetectionGate()
   private var lastUserInputAt: Date = .distantPast
-  private var pendingClipboardPasteCapture = false
-  private var pendingClipboardPasteCaptureArmedAt: Date?
   private var commandCaptureBuffer = TerminalCommandCaptureBuffer()
 
   private let activityDetectionDelay: TimeInterval = 0.12
   private let userInputSuppressionInterval: TimeInterval = 0.4
-  private let clipboardPasteCaptureValidity: TimeInterval = 0.1
-
-  // MARK: - Initialization
 
   init() {
     super.init(frame: NSMakeRect(0, 0, 800, 600))
+    renderer.onBlink = { [weak self] in
+      guard let self, self.isTabActive else {
+        return
+      }
+
+      self.needsDisplay = true
+    }
   }
 
   @available(*, unavailable)
@@ -89,629 +81,400 @@ class GhosttySurfaceView: NSView, NSTextInputClient {
     fatalError("init(coder:) is not supported")
   }
 
-  deinit {
-    if let occlusionObserver {
-      NotificationCenter.default.removeObserver(occlusionObserver)
-    }
-    if let screenChangeObserver {
-      NotificationCenter.default.removeObserver(screenChangeObserver)
-    }
+  override var isFlipped: Bool { true }
+  override var isOpaque: Bool { true }
+  override var acceptsFirstResponder: Bool { true }
+  override var canBecomeKeyView: Bool { true }
 
-    destroySurface()
-  }
-
-  // MARK: - Surface Lifecycle
-
-  /// Creates the ghostty surface for this view.
-  /// Call this after the view has been added to the view hierarchy.
   func createSurface(
     command: String? = nil,
     args: [String] = [],
     workingDirectory: URL? = nil,
     environment: [String: String] = [:]
   ) {
-    guard let app = GhosttyApp.shared.app else {
-      logger.error("Cannot create surface: GhosttyApp not initialized")
-      return
-    }
-
-    guard surface == nil else {
-      return
-    }
-
-    guard window != nil else {
-      pendingLaunchRequest = SurfaceLaunchRequest(
-        command: command,
-        args: args,
-        workingDirectory: workingDirectory,
-        environment: environment
-      )
-      logger.debug("Deferring Ghostty surface creation until view is in a window")
-      return
-    }
-
-    pendingLaunchRequest = nil
-
-    /// Build a shell-safe command string (command + args).
-    let fullCommand: String?
-    if let command {
-      let allParts = [command] + args
-      fullCommand = allParts.map(Self.shellEscape).joined(separator: " ")
-    } else {
-      fullCommand = nil
-    }
-
-    /// Build environment array with stable key/value pairing.
-    let envPairs = Array(environment)
-
-    /// Create the surface config.
-    var config = ghostty_surface_config_new()
-    config.userdata = Unmanaged.passUnretained(self).toOpaque()
-    config.platform_tag = GHOSTTY_PLATFORM_MACOS
-    config.platform = ghostty_platform_u(
-      macos: ghostty_platform_macos_s(nsview: Unmanaged.passUnretained(self).toOpaque())
-    )
-    config.scale_factor = Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
-    config.font_size = 0
-    config.context = GHOSTTY_SURFACE_CONTEXT_WINDOW
-
-    /// Use nested withCString calls to keep C string pointers alive.
-    let wd = workingDirectory?.path ?? ""
-    let cmd = fullCommand ?? ""
-
-    wd.withCString { cWd in
-      config.working_directory = cWd.pointee == 0 ? nil : cWd
-
-      cmd.withCString { cCmd in
-        config.command = cCmd.pointee == 0 ? nil : cCmd
-
-        /// Build env vars array.
-        var envVars: [ghostty_env_var_s] = []
-        envVars.reserveCapacity(envPairs.count)
-
-        /// We need to keep C strings alive, so we use a helper.
-        withExtendedLifetime(envPairs.map { $0.key.utf8CString }) { keyCStrings in
-          withExtendedLifetime(envPairs.map { $0.value.utf8CString }) { valueCStrings in
-            for i in 0..<envPairs.count {
-              keyCStrings[i].withUnsafeBufferPointer { keyBuf in
-                valueCStrings[i].withUnsafeBufferPointer { valBuf in
-                  envVars.append(ghostty_env_var_s(
-                    key: keyBuf.baseAddress,
-                    value: valBuf.baseAddress
-                  ))
-                }
-              }
-            }
-
-            envVars.withUnsafeMutableBufferPointer { buffer in
-              config.env_vars = buffer.baseAddress
-              config.env_var_count = envPairs.count
-
-              self.surface = ghostty_surface_new(app, &config)
-            }
-          }
-        }
-      }
-    }
-
-    if surface == nil {
-      logger.error("ghostty_surface_new failed")
-      return
-    }
-
-    /// Do NOT call sizeDidChange or set_content_scale here.
-    /// The Metal renderer already initialised the layer, contentsScale, and
-    /// wantsLayer during ghostty_surface_new.
-    /// viewDidChangeBackingProperties handles contentsScale updates.
-    /// layout() is the single source of truth for size — calling it here
-    /// would trigger an early SIGWINCH before SwiftUI has performed layout,
-    /// causing the shell to re-render the prompt at the wrong size.
-
-    if let surface {
-      ghostty_surface_set_focus(surface, window?.firstResponder == self)
-      updateWindowOcclusion()
-      ghostty_surface_set_color_scheme(surface, GHOSTTY_COLOR_SCHEME_DARK)
-      updateDisplayId()
-
-      let size = ghostty_surface_size(surface)
-      logger.info(
-        "Ghostty surface ready: px=\(size.width_px)x\(size.height_px), cells=\(size.columns)x\(size.rows), command=\(fullCommand ?? "<default>", privacy: .public)"
-      )
-      logger.info("Ghostty process exited at startup: \(ghostty_surface_process_exited(surface))")
-    }
-
-    GhosttyApp.shared.tick()
-
+    launchRequest = LaunchRequest(command: command, args: args, directory: workingDirectory, environment: environment)
+    requestSurfaceMetricsRefresh()
   }
 
-  /// Destroys the surface and cleans up resources.
   func destroySurface() {
-    if let surface {
-      ghostty_surface_free(surface)
-      self.surface = nil
-    }
-
-    contentSizeBacking = nil
-    pendingSurfaceMetricsRefresh = false
+    launchRequest = nil
+    launchTask?.cancel()
+    launchTask = nil
+    pty?.close()
+    pty = nil
+    vt = nil
+    grid = nil
+    activityDetectionWorkItem?.cancel()
+    activityDetectionWorkItem = nil
+    activityDetectionGate.cancelAll()
+    renderHoldTimeout?.cancel()
+    renderHoldTimeout = nil
+    renderer.reset()
   }
 
-  // MARK: - View Lifecycle
-
-  override var acceptsFirstResponder: Bool { true }
-  override var canBecomeKeyView: Bool { true }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    let center = NotificationCenter.default
+    center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+    center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+    setFocused(false)
+    super.viewWillMove(toWindow: newWindow)
+  }
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-
-    if let occlusionObserver {
-      NotificationCenter.default.removeObserver(occlusionObserver)
-      self.occlusionObserver = nil
-    }
-    if let screenChangeObserver {
-      NotificationCenter.default.removeObserver(screenChangeObserver)
-      self.screenChangeObserver = nil
-    }
-
     if let window {
-      occlusionObserver = NotificationCenter.default.addObserver(
-        forName: NSWindow.didChangeOcclusionStateNotification,
-        object: window,
-        queue: .main
-      ) { [weak self] _ in
-        self?.updateWindowOcclusion()
-      }
-
-      screenChangeObserver = NotificationCenter.default.addObserver(
-        forName: NSWindow.didChangeScreenNotification,
-        object: window,
-        queue: .main
-      ) { [weak self] _ in
-        self?.handleScreenChange()
-      }
+      let center = NotificationCenter.default
+      center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didBecomeKeyNotification, object: window)
+      center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didResignKeyNotification, object: window)
     }
-
-    if window != nil,
-       surface == nil,
-       let request = pendingLaunchRequest
-    {
-      createSurface(
-        command: request.command,
-        args: request.args,
-        workingDirectory: request.workingDirectory,
-        environment: request.environment
-      )
-    }
-
-    updateTrackingAreas()
-    updateWindowOcclusion()
-    GhosttyApp.shared.tick()
+    windowFocusChanged()
+    requestSurfaceMetricsRefresh()
   }
 
-  override func layout() {
-    super.layout()
-    sizeDidChange(bounds.size)
-
-    /// Drain deferred refresh: if a display change or tab activation fired
-    /// while the view was zero-sized, apply the full content-scale + size
-    /// refresh now that we have a valid frame.
-    /// Flag is cleared before the call to prevent re-entrancy if AppKit
-    /// re-enters layout() from within refreshSurfaceMetrics().
-    if pendingSurfaceMetricsRefresh, bounds.size.width > 0, bounds.size.height > 0 {
-      pendingSurfaceMetricsRefresh = false
-      refreshSurfaceMetrics()
-    }
-
-    GhosttyApp.shared.tick()
-  }
-
-  override func setFrameSize(_ newSize: NSSize) {
-    super.setFrameSize(newSize)
-
-    /// Do NOT call sizeDidChange here. layout() is the single source of
-    /// truth for size updates (matching Ghostty's SurfaceScrollView approach).
-    /// Calling from both setFrameSize and layout causes duplicate SIGWINCHs
-    /// which make the shell re-render the prompt multiple times.
+  @objc private func windowFocusChanged() {
+    setFocused(window?.firstResponder === self)
   }
 
   override func viewDidChangeBackingProperties() {
     super.viewDidChangeBackingProperties()
-    updateDisplayId()
-    refreshSurfaceMetrics()
+    requestSurfaceMetricsRefresh()
   }
 
-  /// Applies a full content-scale + size refresh to the GhosttyKit surface.
-  /// Called from viewDidChangeBackingProperties(), handleScreenChange() (async),
-  /// layout() (deferred drain), and requestSurfaceMetricsRefresh() (async fallback).
-  ///
-  /// Zero-sized frames are rejected to avoid sending NaN scale factors;
-  /// the pendingSurfaceMetricsRefresh flag defers the refresh until layout()
-  /// provides a valid frame.
-  private func refreshSurfaceMetrics() {
-    /// Update the layer's contentsScale so the compositor doesn't rescale
-    /// the Metal content. Matches Ghostty's approach — see:
-    /// https://developer.apple.com/library/archive/documentation/GraphicsAnimation/Conceptual/HighResolutionOSX/CapturingScreenContents/CapturingScreenContents.html
-    if let window {
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      layer?.contentsScale = window.backingScaleFactor
-      CATransaction.commit()
-    }
-
-    guard let surface else {
-      return
-    }
-
-    /// Zero-sized hidden tabs must never send content scale — the division
-    /// would produce NaN and corrupt GhosttyKit's font rasterization state.
-    /// Defer the refresh until layout() restores a valid frame.
-    guard frame.size.width > 0,
-          frame.size.height > 0
-    else {
-      pendingSurfaceMetricsRefresh = true
-      return
-    }
-
-    /// Detect x/y scale factor and always send it to the surface — no dedup.
-    /// Matches Ghostty upstream: the content scale must be re-sent unconditionally
-    /// because the compositor may have changed the backing even when the numeric
-    /// scale factor looks identical (e.g. same 2x Retina on a different display).
-    let fbFrame = convertToBacking(frame)
-    let xScale = fbFrame.size.width / frame.size.width
-    let yScale = fbFrame.size.height / frame.size.height
-    ghostty_surface_set_content_scale(surface, xScale, yScale)
-
-    /// Re-send size using the stored contentSize so we don't read stale bounds
-    /// during animations or transitions.
-    let scaledSize = convertToBacking(contentSize)
-    setSurfaceSize(width: UInt32(scaledSize.width), height: UInt32(scaledSize.height))
+  override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    needsLayout = true
   }
 
-  /// Notify libghostty of a size change. Stores the logical size for later reuse
-  /// (e.g. when backing properties change) and converts to framebuffer pixels.
-  /// Skips zero-size updates to avoid sending 0-column terminal dimensions.
-  func sizeDidChange(_ size: CGSize) {
-    guard size.width > 0,
-          size.height > 0
-    else {
-      return
-    }
-
-    let scaledSize = convertToBacking(size)
-    setSurfaceSize(width: UInt32(scaledSize.width), height: UInt32(scaledSize.height))
-    contentSize = size
+  override func layout() {
+    super.layout()
+    updateGrid()
   }
 
-  private func setSurfaceSize(width: UInt32, height: UInt32) {
-    guard let surface,
-          width > 0,
-          height > 0
-    else {
-      return
-    }
-
-    /// No wrapper-side dedup — always forward to GhosttyKit.
-    /// Matches Ghostty upstream; GhosttyKit deduplicates internally.
-    ghostty_surface_set_size(surface, width, height)
-  }
-
-  private func updateWindowOcclusion() {
-    guard let surface else {
-      return
-    }
-
-    let visible = window?.occlusionState.contains(.visible) ?? true
-    ghostty_surface_set_occlusion(surface, visible)
-  }
-
-  /// Tells GhosttyKit which macOS display the surface is on so the Metal
-  /// renderer can use the correct drawable configuration and font rasterization
-  /// for that display's DPI/scale.
-  private func updateDisplayId() {
-    guard let surface,
-          let screenNumber = window?.screen?.deviceDescription[
-            NSDeviceDescriptionKey("NSScreenNumber")
-          ] as? CGDirectDisplayID
-    else {
-      return
-    }
-
-    ghostty_surface_set_display_id(surface, screenNumber)
-  }
-
-  /// Called when the window moves to a different display (e.g. lid close,
-  /// monitor disconnect, or dragging between screens). Updates the display ID
-  /// immediately, then dispatches a metrics refresh on the next runloop
-  /// iteration so the view's coordinate space has settled before we read
-  /// scale factors. Matches Ghostty upstream — see:
-  /// https://github.com/ghostty-org/ghostty/issues/2731
-  private func handleScreenChange() {
-    updateDisplayId()
-
+  func requestSurfaceMetricsRefresh() {
+    needsLayout = true
     DispatchQueue.main.async { [weak self] in
-      self?.refreshSurfaceMetrics()
+      self?.updateGrid()
     }
+  }
+
+  func setTerminalFont(name: String?, size: CGFloat) {
+    guard terminalFont?.name != name || terminalFont?.size != size else {
+      return
+    }
+
+    terminalFont = (name, size)
+    renderer.setFont(name: name, size: size)
+    requestSurfaceMetricsRefresh()
+    needsDisplay = true
+  }
+
+  private func updateGrid() {
+    let size = bounds.size
+    let cell = renderer.cellSize
+    guard window != nil,
+          size.width.isFinite, size.height.isFinite,
+          size.width >= cell.width, size.height >= cell.height
+    else {
+      return
+    }
+
+    let pixels = convertToBacking(cell)
+    let next = Grid(
+      columns: UInt16(clamping: Int(size.width / cell.width)),
+      rows: UInt16(clamping: Int(size.height / cell.height)),
+      cellWidth: UInt32(max(1, pixels.width.rounded())),
+      cellHeight: UInt32(max(1, pixels.height.rounded()))
+    )
+    if let request = launchRequest, vt == nil {
+      launchRequest = nil
+      start(request, size: next)
+    }
+
+    guard let vt, grid != next else {
+      return
+    }
+
+    grid = next
+    selection = nil
+    selectionAnchor = nil
+    vt.resize(columns: next.columns, rows: next.rows, cellWidth: next.cellWidth, cellHeight: next.cellHeight)
+    resizePTY(next)
+    redraw()
+  }
+
+  private func resizePTY(_ size: Grid) {
+    pty?.resize(
+      columns: size.columns, rows: size.rows,
+      pixelWidth: UInt16(clamping: Int(size.columns) * Int(size.cellWidth)),
+      pixelHeight: UInt16(clamping: Int(size.rows) * Int(size.cellHeight))
+    )
+  }
+
+  private func start(_ request: LaunchRequest, size: Grid) {
+    guard let vt = TerminalVT(columns: size.columns, rows: size.rows) else {
+      logger.error("Could not create libghostty-vt terminal")
+      return
+    }
+
+    self.vt = vt
+    vt.onReply = { [weak self] data in
+      self?.pty?.write(data)
+    }
+    launchTask = Task { [weak self] in
+      let environment = await TerminalShellIntegration.environmentForLaunch(request.environment, command: request.command)
+      guard let self, !Task.isCancelled, self.vt === vt else {
+        return
+      }
+
+      self.launchTask = nil
+      self.launchPTY(request, size: self.grid ?? size, environment: environment)
+    }
+  }
+
+  private func launchPTY(_ request: LaunchRequest, size: Grid, environment: [String: String]) {
+    do {
+      pty = try TerminalPTY(
+        command: request.command, arguments: request.args, workingDirectory: request.directory,
+        environment: environment, columns: size.columns, rows: size.rows,
+        onOutput: { [weak self] in self?.receive($0) },
+        onExit: { [weak self] in self?.onClosed?() }
+      )
+      resizePTY(size)
+    } catch {
+      logger.error("Could not start terminal: \(error.localizedDescription)")
+      receive(Data("Unable to start terminal: \(error.localizedDescription)\r\n".utf8))
+    }
+  }
+
+  private func receive(_ data: Data) {
+    guard let vt else {
+      return
+    }
+
+    let completed = vt.completedCommands
+    vt.write(data)
+    if redraw() {
+      markRenderDirty()
+    }
+
+    let title = vt.string(GHOSTTY_TERMINAL_DATA_TITLE)
+    if title != lastTitle {
+      lastTitle = title
+      if !title.isEmpty {
+        onTitleChanged?(title)
+      }
+    }
+
+    let directory = vt.string(GHOSTTY_TERMINAL_DATA_PWD)
+    if directory != lastDirectory {
+      lastDirectory = directory
+      if directory.hasPrefix("/") {
+        onDirectoryChanged?(URL(fileURLWithPath: directory))
+      } else if let url = URL(string: directory), url.isFileURL {
+        onDirectoryChanged?(url)
+      }
+    }
+
+    for _ in completed..<vt.completedCommands {
+      onCommandFinished?()
+    }
+  }
+
+  @discardableResult
+  private func redraw() -> Bool {
+    guard let vt else {
+      return false
+    }
+
+    if vt.mode(2026) {
+      if renderHoldTimeout == nil {
+        let timeout = DispatchWorkItem { [weak self] in
+          guard let self else {
+            return
+          }
+
+          self.vt?.endRenderHold()
+          if self.redraw() {
+            self.markRenderDirty()
+          }
+        }
+        renderHoldTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: timeout)
+      }
+      return false
+    }
+
+    renderHoldTimeout?.cancel()
+    renderHoldTimeout = nil
+    renderer.update(terminal: vt.terminal)
+    if isTabActive {
+      needsDisplay = true
+    }
+    return true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    renderer.draw(in: dirtyRect, bounds: bounds, focused: focused, selection: selection, markedText: markedTextStorage.string)
   }
 
   override func updateTrackingAreas() {
-    /// Remove existing tracking areas.
-    trackingAreas.forEach { removeTrackingArea($0) }
-
-    let area = NSTrackingArea(
-      rect: bounds,
-      options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-      owner: self,
-      userInfo: nil
-    )
-    addTrackingArea(area)
-
+    trackingAreas.forEach(removeTrackingArea)
+    addTrackingArea(NSTrackingArea(
+      rect: bounds, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+      owner: self, userInfo: nil
+    ))
     super.updateTrackingAreas()
   }
 
-  // MARK: - Focus
-
-  func setFocused(_ focused: Bool) {
-    guard let surface else {
+  func setFocused(_ requestedFocus: Bool) {
+    let focused = requestedFocus && isTabActive && window?.isKeyWindow == true
+    guard self.focused != focused else {
       return
     }
 
-    ghostty_surface_set_focus(surface, focused)
+    self.focused = focused
+    if vt?.mode(1004) == true {
+      pty?.write(Data((focused ? "\u{1b}[I" : "\u{1b}[O").utf8))
+    }
+    needsDisplay = true
   }
 
-  func setTabActive(_ isActive: Bool) {
-    guard isTabActive != isActive else {
+  func setTabActive(_ active: Bool) {
+    guard isTabActive != active else {
       return
     }
 
-    isTabActive = isActive
+    isTabActive = active
     activityDetectionWorkItem?.cancel()
     activityDetectionWorkItem = nil
     activityDetectionGate.cancelAll()
     refreshViewportSnapshot()
-  }
-
-  /// Requests a full surface metrics refresh (content scale + size) on the
-  /// next layout pass. Called on tab activation so that a revealed tab always
-  /// re-sends both scale and size to GhosttyKit.
-  ///
-  /// An async fallback retries after one runloop iteration in case SwiftUI
-  /// has not yet expanded the frame from zero when needsLayout is processed.
-  func requestSurfaceMetricsRefresh() {
-    pendingSurfaceMetricsRefresh = true
-    needsLayout = true
-
-    DispatchQueue.main.async { [weak self] in
-      guard let self, self.pendingSurfaceMetricsRefresh else {
-        return
-      }
-
-      self.refreshSurfaceMetrics()
+    if active {
+      needsDisplay = true
     }
   }
 
   override func becomeFirstResponder() -> Bool {
-    let result = super.becomeFirstResponder()
-    if result {
-      setFocused(true)
-    }
-    return result
+    setFocused(true)
+    return super.becomeFirstResponder()
   }
 
   override func resignFirstResponder() -> Bool {
-    let result = super.resignFirstResponder()
-    if result {
-      setFocused(false)
-    }
-    return result
+    setFocused(false)
+    return super.resignFirstResponder()
   }
-
-  // MARK: - Mouse Cursor
-
-  func updateMouseCursor(_ shape: ghostty_action_mouse_shape_e) {
-    let cursor: NSCursor
-    switch shape {
-    case GHOSTTY_MOUSE_SHAPE_TEXT:
-      cursor = .iBeam
-
-    case GHOSTTY_MOUSE_SHAPE_POINTER:
-      cursor = .pointingHand
-
-    case GHOSTTY_MOUSE_SHAPE_CROSSHAIR:
-      cursor = .crosshair
-
-    case GHOSTTY_MOUSE_SHAPE_GRAB:
-      cursor = .openHand
-
-    case GHOSTTY_MOUSE_SHAPE_GRABBING:
-      cursor = .closedHand
-
-    case GHOSTTY_MOUSE_SHAPE_NOT_ALLOWED, GHOSTTY_MOUSE_SHAPE_NO_DROP:
-      cursor = .operationNotAllowed
-
-    case GHOSTTY_MOUSE_SHAPE_EW_RESIZE, GHOSTTY_MOUSE_SHAPE_COL_RESIZE:
-      cursor = .resizeLeftRight
-
-    case GHOSTTY_MOUSE_SHAPE_NS_RESIZE, GHOSTTY_MOUSE_SHAPE_ROW_RESIZE:
-      cursor = .resizeUpDown
-
-    default:
-      cursor = .arrow
-    }
-
-    cursor.set()
-  }
-
-  // MARK: - Keyboard Input
 
   override func keyDown(with event: NSEvent) {
-    noteUserInput()
-
-    guard surface != nil else {
-      self.interpretKeyEvents([event])
+    guard vt != nil else {
+      super.keyDown(with: event)
       return
     }
 
+    noteUserInput()
     if shouldBlockSubmission(for: event) {
       return
     }
 
-    let action: ghostty_input_action_e = event.isARepeat ? GHOSTTY_ACTION_REPEAT : GHOSTTY_ACTION_PRESS
+    let wasComposing = hasMarkedText()
     keyTextAccumulator = []
-
-    /// Let the input manager handle IME composition.
-    self.interpretKeyEvents([event])
-
-    /// Send accumulated text or raw key event.
-    if let list = keyTextAccumulator, !list.isEmpty {
-      for text in list {
-        _ = sendKeyAction(action, event: event, text: text)
-      }
-    } else {
-      _ = sendKeyAction(action, event: event, text: event.ghosttyCharacters)
-    }
-
-    let insertedTexts = keyTextAccumulator ?? []
+    interpretKeyEvents([event])
+    let committed = keyTextAccumulator ?? []
     keyTextAccumulator = nil
 
-    trackCommandCapture(for: event, insertedTexts: insertedTexts)
+    if wasComposing || hasMarkedText() {
+      for text in committed {
+        writeTextToSurface(text)
+      }
+    } else {
+      let action = event.isARepeat ? GHOSTTY_KEY_ACTION_REPEAT : GHOSTTY_KEY_ACTION_PRESS
+      let text = committed.isEmpty ? event.characters : committed.joined()
+      sendKeyAction(action, event: event, text: text)
+    }
 
-    if shouldCountCommandEntry(for: event) {
-      onCommandEntered?()
+    if !wasComposing {
+      trackCommandCapture(for: event, insertedTexts: committed)
+      if shouldCountCommandEntry(for: event) {
+        onCommandEntered?()
+      }
+    } else {
+      for text in committed {
+        trackCommandCaptureText(text, submitOnNewline: false)
+      }
     }
   }
 
-  /// Consumes AppKit text-system command selectors so macOS does not emit
-  /// the default alert sound (beep). The terminal already handles key input
-  /// through Ghostty in `keyDown`.
-  override func doCommand(by selector: Selector) {
-    _ = selector
-  }
+  override func doCommand(by selector: Selector) {}
 
   override func keyUp(with event: NSEvent) {
-    _ = sendKeyAction(GHOSTTY_ACTION_RELEASE, event: event)
+    if !hasMarkedText() {
+      sendKeyAction(GHOSTTY_KEY_ACTION_RELEASE, event: event)
+    }
   }
 
   override func flagsChanged(with event: NSEvent) {
-    let mod: UInt32
+    guard !hasMarkedText() else {
+      return
+    }
+
+    let flag: NSEvent.ModifierFlags
     switch event.keyCode {
-    case 0x39:
-      mod = GHOSTTY_MODS_CAPS.rawValue
-
-    case 0x38, 0x3C:
-      mod = GHOSTTY_MODS_SHIFT.rawValue
-
-    case 0x3B, 0x3E:
-      mod = GHOSTTY_MODS_CTRL.rawValue
-
-    case 0x3A, 0x3D:
-      mod = GHOSTTY_MODS_ALT.rawValue
-
-    case 0x37, 0x36:
-      mod = GHOSTTY_MODS_SUPER.rawValue
-
-    default:
-      return
+    case 54, 55: flag = .command
+    case 56, 60: flag = .shift
+    case 57: flag = .capsLock
+    case 58, 61: flag = .option
+    case 59, 62: flag = .control
+    default: return
     }
-
-    if hasMarkedText() {
-      return
-    }
-
-    let mods = Self.ghosttyMods(event.modifierFlags)
-    var action: ghostty_input_action_e = GHOSTTY_ACTION_RELEASE
-    if mods.rawValue & mod != 0 {
-      action = GHOSTTY_ACTION_PRESS
-    }
-
-    _ = sendKeyAction(action, event: event)
+    sendKeyAction(event.modifierFlags.contains(flag) ? GHOSTTY_KEY_ACTION_PRESS : GHOSTTY_KEY_ACTION_RELEASE, event: event)
   }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    guard let surface else {
+    guard window?.firstResponder === self,
+          event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command
+    else {
       return super.performKeyEquivalent(with: event)
     }
 
-    guard window?.firstResponder === self else {
-      return super.performKeyEquivalent(with: event)
-    }
-
-    /// Check if Ghostty considers this a binding.
-    var keyEvent = Self.makeKeyEvent(GHOSTTY_ACTION_PRESS, event: event)
-    var flags: ghostty_binding_flags_e = .init(0)
-    let isBinding = ghostty_surface_key_is_binding(surface, keyEvent, &flags)
-
-    /// If it's a consumed binding, handle it ourselves.
-    if isBinding && (flags.rawValue & GHOSTTY_BINDING_FLAGS_CONSUMED.rawValue != 0) {
-      keyEvent.text = nil
-      _ = ghostty_surface_key(surface, keyEvent)
+    switch event.charactersIgnoringModifiers?.lowercased() {
+    case "c" where selection != nil:
+      copySelection()
       return true
-    }
 
-    /// Let Cmd+C with selection do copy, Cmd+V do paste.
-    let cmdOnly = event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
+    case "v":
+      pasteFromClipboard()
+      return true
 
-    guard let chars = event.charactersIgnoringModifiers?.lowercased() else {
+    default:
       return super.performKeyEquivalent(with: event)
     }
-
-    if cmdOnly {
-      if chars == "c" && ghostty_surface_has_selection(surface) {
-        /// Copy selection to clipboard.
-        var text = ghostty_text_s()
-        if ghostty_surface_read_selection(surface, &text) {
-          if let ptr = text.text, text.text_len > 0 {
-            let str = String(cString: ptr)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(str, forType: .string)
-          }
-          ghostty_surface_free_text(surface, &text)
-        }
-        return true
-      }
-
-      if chars == "v" {
-        noteUserInput()
-        pendingClipboardPasteCapture = true
-        pendingClipboardPasteCaptureArmedAt = Date()
-
-        /// Paste from clipboard via ghostty binding action.
-        let action = "paste_from_clipboard"
-        let didPaste = ghostty_surface_binding_action(surface, action, UInt(action.count))
-        if !didPaste {
-          pendingClipboardPasteCapture = false
-          pendingClipboardPasteCaptureArmedAt = nil
-        }
-        return true
-      }
-    }
-
-    return super.performKeyEquivalent(with: event)
   }
 
-  private func sendKeyAction(
-    _ action: ghostty_input_action_e,
-    event: NSEvent,
-    text: String? = nil,
-    composing: Bool = false
-  ) -> Bool {
-    guard let surface else {
-      return false
-    }
-
-    var keyEvent = Self.makeKeyEvent(action, event: event)
-    keyEvent.composing = composing
-
-    if let text,
-       !text.isEmpty,
-       let first = text.utf8.first,
-       first >= 0x20
-    {
-      return text.withCString { ptr in
-        keyEvent.text = ptr
-        return ghostty_surface_key(surface, keyEvent)
+  private func sendKeyAction(_ action: GhosttyKeyAction, event: NSEvent, text: String? = nil) {
+    let key = TerminalKeyMapping.key(event.keyCode)
+    let visibleText = text.flatMap { value -> String? in
+      guard let first = value.unicodeScalars.first,
+            first.properties.generalCategory != .control,
+            !(0xF700...0xF8FF).contains(first.value)
+      else {
+        return nil
       }
-    } else {
-      return ghostty_surface_key(surface, keyEvent)
+
+      return value
     }
+    let codepoint = event.characters(byApplyingModifiers: [])?.unicodeScalars.first?.value ?? 0
+    guard let data = vt?.encodeKey(
+      key, action: action, modifiers: TerminalKeyMapping.modifiers(event.modifierFlags),
+      text: visibleText, unshifted: codepoint
+    ), !data.isEmpty else {
+      return
+    }
+
+    if action != GHOSTTY_KEY_ACTION_RELEASE {
+      vt?.scrollToBottom()
+      selection = nil
+      redraw()
+    }
+    pty?.write(data)
   }
 
   private func shouldCountCommandEntry(for event: NSEvent) -> Bool {
@@ -848,273 +611,188 @@ class GhosttySurfaceView: NSView, NSTextInputClient {
     return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
   }
 
-  static func makeKeyEvent(
-    _ action: ghostty_input_action_e,
-    event: NSEvent
-  ) -> ghostty_input_key_s {
-    var keyEvent = ghostty_input_key_s()
-    keyEvent.action = action
-    keyEvent.keycode = UInt32(event.keyCode)
-    keyEvent.text = nil
-    keyEvent.composing = false
-    keyEvent.mods = ghosttyMods(event.modifierFlags)
-
-    /// consumed_mods: remove ctrl and super from what we report.
-    keyEvent.consumed_mods = ghosttyMods(
-      event.modifierFlags.subtracting([.control, .command])
-    )
-
-    /// Unshifted codepoint for physical key identification.
-    keyEvent.unshifted_codepoint = 0
-    if event.type == .keyDown || event.type == .keyUp {
-      if let chars = event.characters(byApplyingModifiers: []),
-         let scalar = chars.unicodeScalars.first
-      {
-        keyEvent.unshifted_codepoint = scalar.value
-      }
-    }
-
-    return keyEvent
-  }
-
-  // MARK: - Modifier Conversion
-
-  static func ghosttyMods(_ flags: NSEvent.ModifierFlags) -> ghostty_input_mods_e {
-    var mods: UInt32 = GHOSTTY_MODS_NONE.rawValue
-
-    if flags.contains(.shift) { mods |= GHOSTTY_MODS_SHIFT.rawValue }
-    if flags.contains(.control) { mods |= GHOSTTY_MODS_CTRL.rawValue }
-    if flags.contains(.option) { mods |= GHOSTTY_MODS_ALT.rawValue }
-    if flags.contains(.command) { mods |= GHOSTTY_MODS_SUPER.rawValue }
-    if flags.contains(.capsLock) { mods |= GHOSTTY_MODS_CAPS.rawValue }
-
-    let raw = flags.rawValue
-    if raw & UInt(NX_DEVICERSHIFTKEYMASK) != 0 { mods |= GHOSTTY_MODS_SHIFT_RIGHT.rawValue }
-    if raw & UInt(NX_DEVICERCTLKEYMASK) != 0 { mods |= GHOSTTY_MODS_CTRL_RIGHT.rawValue }
-    if raw & UInt(NX_DEVICERALTKEYMASK) != 0 { mods |= GHOSTTY_MODS_ALT_RIGHT.rawValue }
-    if raw & UInt(NX_DEVICERCMDKEYMASK) != 0 { mods |= GHOSTTY_MODS_SUPER_RIGHT.rawValue }
-
-    return ghostty_input_mods_e(mods)
-  }
-
-  // MARK: - Mouse Input
-
   override func mouseDown(with event: NSEvent) {
-    guard let surface else {
+    window?.makeFirstResponder(self)
+    onMouseDown?()
+    if reportMouse(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT) {
       return
     }
 
-    onMouseDown?()
+    selectionAnchor = cellIndex(event)
+    selection = nil
+    needsDisplay = true
+  }
 
-    if window?.firstResponder !== self {
-      window?.makeFirstResponder(self)
+  override func mouseDragged(with event: NSEvent) {
+    if reportMouse(event, action: GHOSTTY_MOUSE_ACTION_MOTION, button: GHOSTTY_MOUSE_BUTTON_LEFT) {
+      return
+    }
+    guard let first = selectionAnchor, let last = cellIndex(event) else {
+      return
     }
 
-    let mods = Self.ghosttyMods(event.modifierFlags)
-    _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods)
+    selection = min(first, last)...max(first, last)
+    needsDisplay = true
   }
 
   override func mouseUp(with event: NSEvent) {
-    guard let surface else {
-      return
-    }
+    _ = reportMouse(event, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_LEFT)
+    selectionAnchor = nil
+  }
 
-    let mods = Self.ghosttyMods(event.modifierFlags)
-    _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mods)
-    ghostty_surface_mouse_pressure(surface, 0, 0)
+  override func mouseMoved(with event: NSEvent) {
+    _ = reportMouse(event, action: GHOSTTY_MOUSE_ACTION_MOTION)
   }
 
   override func rightMouseDown(with event: NSEvent) {
-    guard let surface else {
-      super.rightMouseDown(with: event)
-      return
-    }
-
-    if window?.firstResponder !== self {
-      window?.makeFirstResponder(self)
-    }
-
-    let mods = Self.ghosttyMods(event.modifierFlags)
-    if !ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_RIGHT, mods) {
+    if !reportMouse(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_RIGHT) {
       super.rightMouseDown(with: event)
     }
   }
 
   override func rightMouseUp(with event: NSEvent) {
-    guard let surface else {
-      super.rightMouseUp(with: event)
-      return
-    }
-
-    let mods = Self.ghosttyMods(event.modifierFlags)
-    if !ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_RIGHT, mods) {
-      super.rightMouseUp(with: event)
-    }
-  }
-
-  override func otherMouseDown(with event: NSEvent) {
-    guard let surface else {
-      super.otherMouseDown(with: event)
-      return
-    }
-
-    if window?.firstResponder !== self {
-      window?.makeFirstResponder(self)
-    }
-
-    let mods = Self.ghosttyMods(event.modifierFlags)
-    let button = mapMouseButton(event.buttonNumber)
-    _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, button, mods)
-  }
-
-  override func otherMouseUp(with event: NSEvent) {
-    guard let surface else {
-      super.otherMouseUp(with: event)
-      return
-    }
-
-    let mods = Self.ghosttyMods(event.modifierFlags)
-    let button = mapMouseButton(event.buttonNumber)
-    _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, button, mods)
-  }
-
-  override func mouseMoved(with event: NSEvent) {
-    sendMousePos(event)
-  }
-
-  override func mouseDragged(with event: NSEvent) {
-    sendMousePos(event)
+    _ = reportMouse(event, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_RIGHT)
   }
 
   override func rightMouseDragged(with event: NSEvent) {
-    sendMousePos(event)
+    _ = reportMouse(event, action: GHOSTTY_MOUSE_ACTION_MOTION, button: GHOSTTY_MOUSE_BUTTON_RIGHT)
+  }
+
+  override func otherMouseDown(with event: NSEvent) {
+    _ = reportMouse(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_MIDDLE)
+  }
+
+  override func otherMouseUp(with event: NSEvent) {
+    _ = reportMouse(event, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_MIDDLE)
   }
 
   override func otherMouseDragged(with event: NSEvent) {
-    sendMousePos(event)
+    _ = reportMouse(event, action: GHOSTTY_MOUSE_ACTION_MOTION, button: GHOSTTY_MOUSE_BUTTON_MIDDLE)
   }
 
   override func scrollWheel(with event: NSEvent) {
-    guard let surface else {
+    guard let vt else {
       return
     }
 
-    var x = event.scrollingDeltaX
-    var y = event.scrollingDeltaY
-    if event.hasPreciseScrollingDeltas {
-      x *= 2
-      y *= 2
-    }
-
-    /// Build scroll mods as packed int.
-    var scrollMods: Int32 = 0
-    if event.hasPreciseScrollingDeltas {
-      scrollMods |= 1  /// precision bit
-    }
-
-    ghostty_surface_mouse_scroll(surface, x, y, scrollMods)
-  }
-
-  override func pressureChange(with event: NSEvent) {
-    guard let surface else {
+    let delta = event.scrollingDeltaY
+    scrollRemainder += event.hasPreciseScrollingDeltas ? delta / renderer.cellSize.height : delta
+    let lines = Int(scrollRemainder)
+    guard lines != 0 else {
       return
     }
 
-    ghostty_surface_mouse_pressure(surface, UInt32(event.stage), Double(event.pressure))
-  }
-
-  private func sendMousePos(_ event: NSEvent) {
-    guard let surface else {
-      return
-    }
-
-    let pos = convert(event.locationInWindow, from: nil)
-    let mods = Self.ghosttyMods(event.modifierFlags)
-
-    /// Flip Y: AppKit origin is bottom-left, ghostty expects top-left.
-    ghostty_surface_mouse_pos(surface, pos.x, frame.height - pos.y, mods)
-  }
-
-  private func mapMouseButton(_ buttonNumber: Int) -> ghostty_input_mouse_button_e {
-    switch buttonNumber {
-    case 0: return GHOSTTY_MOUSE_LEFT
-    case 1: return GHOSTTY_MOUSE_RIGHT
-    case 2: return GHOSTTY_MOUSE_MIDDLE
-    case 3: return GHOSTTY_MOUSE_FOUR
-    case 4: return GHOSTTY_MOUSE_FIVE
-    default: return GHOSTTY_MOUSE_UNKNOWN
-    }
-  }
-
-  // MARK: - NSTextInputClient
-
-  func insertText(_ string: Any, replacementRange: NSRange) {
-    let str: String
-    if let attrStr = string as? NSAttributedString {
-      str = attrStr.string
-    } else if let s = string as? String {
-      str = s
+    scrollRemainder -= CGFloat(lines)
+    if vt.tracksMouse, !event.modifierFlags.contains(.shift) {
+      let button = lines > 0 ? GHOSTTY_MOUSE_BUTTON_FOUR : GHOSTTY_MOUSE_BUTTON_FIVE
+      for _ in 0..<abs(lines) {
+        _ = reportMouse(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: button)
+      }
+    } else if vt.alternateScreen, vt.mode(1007),
+              let step = vt.encodeKey(
+                lines > 0 ? GHOSTTY_KEY_ARROW_UP : GHOSTTY_KEY_ARROW_DOWN,
+                action: GHOSTTY_KEY_ACTION_PRESS, modifiers: 0
+              )
+    {
+      for _ in 0..<abs(lines) {
+        pty?.write(step)
+      }
     } else {
+      selection = nil
+      vt.scroll(-lines)
+      redraw()
+    }
+  }
+
+  private func reportMouse(
+    _ event: NSEvent,
+    action: GhosttyMouseAction,
+    button: GhosttyMouseButton? = nil
+  ) -> Bool {
+    guard let vt, vt.tracksMouse, !event.modifierFlags.contains(.shift) else {
+      return false
+    }
+
+    let point = convert(event.locationInWindow, from: nil)
+    let mouse = convertToBacking(NSPoint(x: point.x - bounds.minX, y: point.y - bounds.minY))
+    let origin = convertToBacking(NSPoint.zero)
+    if let data = vt.encodeMouse(
+      action: action, button: button, modifiers: TerminalKeyMapping.modifiers(event.modifierFlags),
+      point: NSPoint(x: mouse.x - origin.x, y: mouse.y - origin.y),
+      size: convertToBacking(bounds.size), cellSize: convertToBacking(renderer.cellSize)
+    ), !data.isEmpty {
+      pty?.write(data)
+    }
+    return true
+  }
+
+  private func cellIndex(_ event: NSEvent) -> Int? {
+    guard renderer.columns > 0, renderer.rows > 0 else {
+      return nil
+    }
+
+    let point = convert(event.locationInWindow, from: nil)
+    let col = min(max(Int(floor((point.x - bounds.minX) / renderer.cellSize.width)), 0), renderer.columns - 1)
+    let row = min(max(Int(floor((point.y - bounds.minY) / renderer.cellSize.height)), 0), renderer.rows - 1)
+    return row * renderer.columns + col
+  }
+
+  private func copySelection() {
+    guard let selection else {
       return
     }
 
-    /// If we're accumulating for keyDown, add to the list.
-    if keyTextAccumulator != nil {
-      keyTextAccumulator?.append(str)
-      return
-    }
+    let pasteboard = NSPasteboard.general
+    pasteboard.clearContents()
+    pasteboard.setString(renderer.selectionText(selection), forType: .string)
+  }
 
-    /// Direct text input (e.g. from IME finalization).
-    guard let surface else {
+  private func pasteFromClipboard() {
+    guard let text = NSPasteboard.general.string(forType: .string),
+          let data = vt?.encodePaste(text),
+          pty?.write(data) == true
+    else {
       return
     }
 
     noteUserInput()
-    trackCommandCaptureText(str, submitOnNewline: false)
+    trackCommandCaptureText(text, submitOnNewline: false)
+    vt?.scrollToBottom()
+    selection = nil
+    redraw()
+  }
 
-    str.withCString { ptr in
-      ghostty_surface_text(surface, ptr, UInt(str.utf8.count))
+  func insertText(_ string: Any, replacementRange: NSRange) {
+    guard let text = (string as? NSAttributedString)?.string ?? string as? String else {
+      return
     }
+
+    if keyTextAccumulator != nil {
+      keyTextAccumulator?.append(text)
+      return
+    }
+
+    noteUserInput()
+    trackCommandCaptureText(text, submitOnNewline: false)
+    writeTextToSurface(text)
   }
 
   func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-    let attrStr: NSAttributedString
-    if let a = string as? NSAttributedString {
-      attrStr = a
-    } else if let s = string as? String {
-      attrStr = NSAttributedString(string: s)
-    } else {
-      return
+    if let attributed = string as? NSAttributedString {
+      markedTextStorage = attributed
+    } else if let text = string as? String {
+      markedTextStorage = NSAttributedString(string: text)
     }
 
-    markedTextStorage = NSMutableAttributedString(attributedString: attrStr)
-    if attrStr.length > 0 {
-      markedRange_ = NSRange(location: 0, length: attrStr.length)
-    } else {
-      markedRange_ = NSRange(location: NSNotFound, length: 0)
-    }
+    markedRange_ = NSRange(location: markedTextStorage.length > 0 ? 0 : NSNotFound, length: markedTextStorage.length)
     selectedRange_ = selectedRange
-
-    /// Send preedit string to ghostty.
-    guard let surface else {
-      return
-    }
-
-    let text = attrStr.string
-    text.withCString { ptr in
-      ghostty_surface_preedit(surface, ptr, UInt(text.utf8.count))
-    }
+    needsDisplay = true
   }
 
   func unmarkText() {
-    markedTextStorage = NSMutableAttributedString()
+    markedTextStorage = NSAttributedString()
     markedRange_ = NSRange(location: NSNotFound, length: 0)
-
-    guard let surface else {
-      return
-    }
-
-    ghostty_surface_preedit(surface, nil, 0)
+    needsDisplay = true
   }
 
   func selectedRange() -> NSRange {
@@ -1138,181 +816,93 @@ class GhosttySurfaceView: NSView, NSTextInputClient {
   }
 
   func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
-    guard let surface else {
+    guard let window else {
       return .zero
     }
 
-    var x: Double = 0
-    var y: Double = 0
-    var w: Double = 0
-    var h: Double = 0
-    ghostty_surface_ime_point(surface, &x, &y, &w, &h)
-
-    let pointInView = NSPoint(x: x, y: y)
-    let sizeInView = NSSize(width: w, height: h)
-
-    guard let window else {
-      return NSRect(origin: pointInView, size: sizeInView)
-    }
-
-    let pointInWindow = convert(pointInView, to: nil)
-    let screenRect = window.convertToScreen(NSRect(origin: pointInWindow, size: sizeInView))
-    return screenRect
+    return window.convertToScreen(convert(renderer.cursorRect, to: nil))
   }
 
-  func characterIndex(for point: NSPoint) -> Int {
-    NSNotFound
-  }
+  func characterIndex(for point: NSPoint) -> Int { NSNotFound }
 }
-
-// MARK: - InjectableSurface
 
 extension GhosttySurfaceView: InjectableSurface {
   func injectText(_ text: String) -> Bool {
-    guard surface != nil else {
+    guard writeTextToSurface(text) else {
       return false
     }
 
     noteUserInput()
     trackCommandCaptureText(text)
-
-    return writeTextToSurface(text)
-  }
-
-  func injectCommand(_ command: String, submit: CommandSubmitMode) -> Bool {
-    guard surface != nil else {
-      return false
-    }
-
-    guard injectText(command) else {
-      return false
-    }
-
-    if submit == .execute {
-      return injectText("\r")
-    }
-
     return true
   }
 
+  func injectCommand(_ command: String, submit: CommandSubmitMode) -> Bool {
+    let suffix = submit == .execute ? "\r" : ""
+    return injectText(command + suffix)
+  }
+
   func injectPaste(_ text: String, mode: PasteMode) -> Bool {
-    guard surface != nil else {
+    let payload = mode == .bracketed ? "\u{1b}[200~" + text + "\u{1b}[201~" : text
+    guard writeTextToSurface(payload) else {
       return false
     }
 
     noteUserInput()
     trackCommandCaptureText(text, submitOnNewline: false)
-
-    switch mode {
-    case .bracketed:
-      // Send bracketed paste escape sequences directly to the PTY,
-      // avoiding any system clipboard manipulation.
-      let bracketedText = "\u{1b}[200~" + text + "\u{1b}[201~"
-      return writeTextToSurface(bracketedText)
-
-    case .plain:
-      return writeTextToSurface(text)
-    }
+    return true
   }
 
   func injectControl(_ signal: ControlSignal) -> Bool {
-    guard let surface else {
+    guard pty?.write(Data([signal.asciiValue])) == true else {
       return false
     }
 
     noteUserInput()
-
     if signal == .ctrlC {
       commandCaptureBuffer.clear()
     }
-
-    var cchar = CChar(bitPattern: signal.asciiValue)
-    return withUnsafePointer(to: &cchar) { ptr in
-      ghostty_surface_text(surface, ptr, 1)
-      return true
-    }
-  }
-
-  func injectKey(keyCode: UInt32, modifiers: UInt32) -> Bool {
-    guard let surface else {
-      return false
-    }
-
-    var keyEvent = ghostty_input_key_s()
-    keyEvent.action = GHOSTTY_ACTION_PRESS
-    keyEvent.keycode = keyCode
-    keyEvent.mods = ghostty_input_mods_e(modifiers)
-    keyEvent.text = nil
-    keyEvent.composing = false
-    _ = ghostty_surface_key(surface, keyEvent)
-
-    keyEvent.action = GHOSTTY_ACTION_RELEASE
-    _ = ghostty_surface_key(surface, keyEvent)
-
     return true
   }
 
-  private func writeTextToSurface(_ text: String) -> Bool {
-    guard let surface else {
+  func injectKey(keyCode: UInt32, modifiers: UInt32) -> Bool {
+    guard let vt, let pty else {
       return false
     }
 
-    return text.withCString { ptr in
-      ghostty_surface_text(surface, ptr, UInt(text.utf8.count))
-      return true
+    let key = TerminalKeyMapping.key(UInt16(truncatingIfNeeded: keyCode))
+    let mods = GhosttyMods(truncatingIfNeeded: modifiers)
+    var input = Data()
+    for action in [GHOSTTY_KEY_ACTION_PRESS, GHOSTTY_KEY_ACTION_RELEASE] {
+      if let data = vt.encodeKey(key, action: action, modifiers: mods) {
+        input.append(data)
+      }
     }
+    return !input.isEmpty && pty.write(input)
+  }
+
+  @discardableResult
+  private func writeTextToSurface(_ text: String) -> Bool {
+    guard pty?.write(Data(text.utf8)) == true else {
+      return false
+    }
+
+    vt?.scrollToBottom()
+    selection = nil
+    redraw()
+    return true
   }
 }
 
-// MARK: - Viewport Reading & Render Dirty Flag
-
 extension GhosttySurfaceView {
-  /// Reads the full visible viewport text from the terminal surface.
   func readViewportText() -> String? {
-    guard let surface else {
+    guard vt != nil else {
       return nil
     }
 
-    let size = ghostty_surface_size(surface)
-
-    guard size.columns > 0, size.rows > 0 else {
-      return nil
-    }
-
-    var sel = ghostty_selection_s()
-    sel.top_left = ghostty_point_s(
-      tag: GHOSTTY_POINT_VIEWPORT,
-      coord: GHOSTTY_POINT_COORD_TOP_LEFT,
-      x: 0,
-      y: 0
-    )
-    sel.bottom_right = ghostty_point_s(
-      tag: GHOSTTY_POINT_VIEWPORT,
-      coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT,
-      x: UInt32(size.columns - 1),
-      y: UInt32(size.rows - 1)
-    )
-    sel.rectangle = false
-
-    var text = ghostty_text_s()
-
-    guard ghostty_surface_read_text(surface, sel, &text) else {
-      return nil
-    }
-
-    defer { ghostty_surface_free_text(surface, &text) }
-
-    guard let ptr = text.text, text.text_len > 0 else {
-      return nil
-    }
-
-    return String(
-      bytes: UnsafeRawBufferPointer(start: ptr, count: Int(text.text_len)),
-      encoding: .utf8
-    )
+    return renderer.viewportText
   }
 
-  /// Called from GhosttyApp action callback on GHOSTTY_ACTION_RENDER.
   func markRenderDirty() {
     hasNewRenderSinceLastRead = true
     scheduleBackgroundActivityDetection()
@@ -1325,24 +915,6 @@ extension GhosttySurfaceView {
 
   private func noteUserInput() {
     lastUserInputAt = Date()
-  }
-
-  func captureClipboardPasteIfNeeded(_ text: String) {
-    guard pendingClipboardPasteCapture else {
-      return
-    }
-
-    guard let armedAt = pendingClipboardPasteCaptureArmedAt,
-          Date().timeIntervalSince(armedAt) <= clipboardPasteCaptureValidity
-    else {
-      pendingClipboardPasteCapture = false
-      self.pendingClipboardPasteCaptureArmedAt = nil
-      return
-    }
-
-    pendingClipboardPasteCapture = false
-    pendingClipboardPasteCaptureArmedAt = nil
-    trackCommandCaptureText(text, submitOnNewline: false)
   }
 
   private func nextViewportSnapshotGeneration() -> UInt64 {
@@ -1460,34 +1032,5 @@ extension GhosttySurfaceView {
         self.lastViewportSnapshot = stripped
       }
     }
-  }
-}
-
-// MARK: - NSEvent Extension
-
-extension NSEvent {
-  /// Returns the characters suitable for sending to ghostty, filtering out
-  /// control characters and PUA range (function keys).
-  var ghosttyCharacters: String? {
-    guard let characters else {
-      return nil
-    }
-
-    if characters.count == 1,
-       let scalar = characters.unicodeScalars.first
-    {
-      /// Skip control characters.
-      if scalar.value < 0x20 {
-        return self.characters(byApplyingModifiers: modifierFlags.subtracting(.control))
-      }
-
-      /// Skip PUA range (macOS reserves 0xF700-0xF8FF for function key codes
-      /// like arrow keys, F1-F24, etc. — see NSEvent.h special characters).
-      if scalar.value >= 0xF700 && scalar.value <= 0xF8FF {
-        return nil
-      }
-    }
-
-    return characters
   }
 }

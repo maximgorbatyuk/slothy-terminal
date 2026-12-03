@@ -4,7 +4,7 @@
 
 A native macOS SwiftUI app that hosts:
 
-- one or more **terminal surfaces** rendered by libghostty (Metal-accelerated PTY emulator)
+- one or more **terminal surfaces** with AppKit rendering, Darwin PTYs, and libghostty-vt emulation
 - a **Git client** view that runs `git` as a subprocess
 - a **file editor** built on STTextView with tree-sitter syntax highlighting (Swift + Markdown grammars bundled)
 - a **usage stats** display that polls third-party APIs (Cursor, Anthropic) using credentials in the macOS Keychain
@@ -26,11 +26,12 @@ There is no backend service we own. Everything runs in-process on the user's Mac
 │        │                  └─►  UsageService   ──►  Keychain          │
 │        ▼                                                             │
 │   GhosttySurfaceView (NSView + NSTextInputClient)                    │
+│        ├── TerminalRenderer (AppKit / Core Text)                      │
+│        ├── TerminalVT (libghostty-vt C API)                           │
+│        ▼                                                             │
+│   TerminalPTY (Darwin PTY and child process)                          │
 │        │                                                             │
 │        ▼                                                             │
-│   libghostty (C ABI, Metal renderer)                                 │
-│        │                                                             │
-│        ▼ PTY                                                         │
 │   spawned process: claude / opencode / $SHELL                        │
 └──────────────────────────────────────────────────────────────────────┘
 
@@ -39,7 +40,7 @@ There is no backend service we own. Everything runs in-process on the user's Mac
    │  EdDSA-signed DMG           │
 ```
 
-The only stable native-code dependency is `GhosttyKit.xcframework` (built from the Ghostty source — see `docs/release.md`). The xcframework is not in the git tree. A fresh clone cannot build in Xcode until it is produced.
+Xcode fetches the official macOS libghostty-vt binary through the local package at `Vendor/GhosttyVt`. The package pins the artifact URL and checksum. See [Release Guide](release.md) for dependency updates.
 
 SPM-resolved dependencies pulled by the Xcode target:
 
@@ -61,7 +62,7 @@ Source lives under `SlothyTerminal/`. Each subdirectory has a single responsibil
 | `Models/` | Plain value types (`Tab`, `Workspace`, `AppConfig`, `SavedPrompt`, etc.). Domain shapes documented in `docs/domain.md`. | SPM. |
 | `Services/` | Long-running app services and stateless utilities — config, git, usage, logging, file scanners, file editor I/O (`FileEditorService`). | Mixed. SPM-covered set is enumerated in `Package.swift`. UI- or Sparkle- or AppKit-bound services (`UpdateManager`, `ExternalAppManager`, `DirectoryTreeManager`, `FinderServicesProvider`) are Xcode-only. `FileEditorService` is SPM-covered. |
 | `Injection/` | Per-tab FIFO queue + registry of live terminal surfaces. Used to programmatically write into a running session. See `docs/domain.md` § *Injection*. | SPM. |
-| `Terminal/` | `GhosttyApp` singleton + `GhosttySurfaceView` `NSView` subclass. The libghostty C-ABI boundary lives here. | Xcode-only. |
+| `Terminal/` | `GhosttySurfaceView` hosts AppKit input, `TerminalRenderer` draws the cell grid, `TerminalVT` owns the libghostty-vt state, and `TerminalPTY` manages the child process and I/O. | Xcode-only. |
 | `Views/` | All SwiftUI views — main window, tab bar, sidebars, settings, git client, dialogs. | Xcode-only. |
 | `Views/Editor/` | Editor tab — STTextView SwiftUI host, tree-sitter syntax highlighting plugin, theme palette, file menu hooks. | Xcode-only (depends on STTextView + tree-sitter SPM products that are not in the test target). |
 | `Resources/` | Build-config JSON (`Config.debug.json` / `Config.release.json`), bundled fonts, third-party licences. | Bundled into the app. |
@@ -92,5 +93,5 @@ Source lives under `SlothyTerminal/`. Each subdirectory has a single responsibil
 - **Distribution:** signed, notarized DMG attached to a GitHub Release tag `vYYYY.M.PATCH`.
 - **Auto-update:** Sparkle reads `appcast.xml` from `main` on GitHub at the URL embedded in `Info.plist` (`SUFeedURL`). Each entry is verified against the EdDSA public key (`SUPublicEDKey`).
 - **Release pipeline:** `scripts/build-release.sh` and `scripts/release.sh`. Detailed steps in `docs/release.md`.
-- **CI:** `.github/workflows/ci.yml` runs `swift build` + `swift test` and a lint pass on every PR to `develop` or `main`. CI does not build the Xcode target (it cannot — `GhosttyKit.xcframework` is not committed).
+- **CI:** `.github/workflows/ci.yml` runs `swift build`, `swift test`, and lint on every PR to `develop` or `main`. Validate app-only changes with the Xcode build and terminal smoke coverage in [Testing](testing.md).
 - **Sandboxing:** the app is not sandboxed. The user's PTY can run any binary on PATH.

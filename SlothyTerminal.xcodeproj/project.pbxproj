@@ -14,12 +14,11 @@
 		870719D12FC04F6B0066028C /* TreeSitterSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 870719D02FC04F6B0066028C /* TreeSitterSwift */; };
 		870719D42FC04FCF0066028C /* TreeSitterMarkdown in Frameworks */ = {isa = PBXBuildFile; productRef = 870719D32FC04FCF0066028C /* TreeSitterMarkdown */; };
 		873AFBE02F310CB60054BEC8 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 873AFBDF2F310CB60054BEC8 /* Sparkle */; };
-		87A00001DEAD0000BEEF0001 /* GhosttyKit.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 87A00002DEAD0000BEEF0002 /* GhosttyKit.xcframework */; };
+		87A00001DEAD0000BEEF0001 /* GhosttyVt in Frameworks */ = {isa = PBXBuildFile; productRef = 87A00003DEAD0000BEEF0003 /* GhosttyVt */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		873AF9E02F30C1F90054BEC8 /* SlothyTerminal.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SlothyTerminal.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		87A00002DEAD0000BEEF0002 /* GhosttyKit.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = GhosttyKit.xcframework; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -50,7 +49,7 @@
 			files = (
 				870719D42FC04FCF0066028C /* TreeSitterMarkdown in Frameworks */,
 				870719C92FC04F280066028C /* Neon in Frameworks */,
-				87A00001DEAD0000BEEF0001 /* GhosttyKit.xcframework in Frameworks */,
+				87A00001DEAD0000BEEF0001 /* GhosttyVt in Frameworks */,
 				870719D12FC04F6B0066028C /* TreeSitterSwift in Frameworks */,
 				870719CC2FC04F340066028C /* SwiftTreeSitter in Frameworks */,
 				873AFBE02F310CB60054BEC8 /* Sparkle in Frameworks */,
@@ -65,7 +64,6 @@
 		873AF9D72F30C1F90054BEC8 = {
 			isa = PBXGroup;
 			children = (
-				87A00002DEAD0000BEEF0002 /* GhosttyKit.xcframework */,
 				873AF9E22F30C1F90054BEC8 /* SlothyTerminal */,
 				873AF9E12F30C1F90054BEC8 /* Products */,
 			);
@@ -99,6 +97,7 @@
 			);
 			name = SlothyTerminal;
 			packageProductDependencies = (
+				87A00003DEAD0000BEEF0003 /* GhosttyVt */,
 				873AFBDF2F310CB60054BEC8 /* Sparkle */,
 				870719C52FC04EBB0066028C /* STTextView */,
 				870719C82FC04F280066028C /* Neon */,
@@ -136,6 +135,7 @@
 			mainGroup = 873AF9D72F30C1F90054BEC8;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				87A00002DEAD0000BEEF0002 /* XCLocalSwiftPackageReference "Vendor/GhosttyVt" */,
 				873AFBDE2F310CB60054BEC8 /* XCRemoteSwiftPackageReference "Sparkle" */,
 				870719C42FC04EBB0066028C /* XCRemoteSwiftPackageReference "STTextView" */,
 				870719C72FC04F280066028C /* XCRemoteSwiftPackageReference "Neon" */,
@@ -302,7 +302,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 66;
+				CURRENT_PROJECT_VERSION = 67;
 				DEVELOPMENT_TEAM = EKKL63HDHJ;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -321,13 +321,14 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 2026.3.19;
+				MARKETING_VERSION = 2027.1.1;
 				OTHER_LDFLAGS = "-lstdc++";
 				PRODUCT_BUNDLE_IDENTIFIER = mgorbatyuk.dev.SlothyTerminal;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = SlothyTerminal/Terminal/TerminalPTYBridge.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -340,7 +341,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 66;
+				CURRENT_PROJECT_VERSION = 67;
 				DEVELOPMENT_TEAM = EKKL63HDHJ;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -358,13 +359,14 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 2026.3.19;
+				MARKETING_VERSION = 2027.1.1;
 				OTHER_LDFLAGS = "-lstdc++";
 				PRODUCT_BUNDLE_IDENTIFIER = mgorbatyuk.dev.SlothyTerminal;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = SlothyTerminal/Terminal/TerminalPTYBridge.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;
@@ -391,6 +393,13 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		87A00002DEAD0000BEEF0002 /* XCLocalSwiftPackageReference "Vendor/GhosttyVt" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Vendor/GhosttyVt;
+		};
+/* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
 		870719C42FC04EBB0066028C /* XCRemoteSwiftPackageReference "STTextView" */ = {
@@ -444,6 +453,11 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		87A00003DEAD0000BEEF0003 /* GhosttyVt */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 87A00002DEAD0000BEEF0002 /* XCLocalSwiftPackageReference "Vendor/GhosttyVt" */;
+			productName = GhosttyVt;
+		};
 		870719C52FC04EBB0066028C /* STTextView */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 870719C42FC04EBB0066028C /* XCRemoteSwiftPackageReference "STTextView" */;

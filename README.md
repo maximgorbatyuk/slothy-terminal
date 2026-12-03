@@ -25,7 +25,7 @@ Use Claude CLI, OpenCode, or plain terminal sessions in a clean tabbed interface
 ## Features
 
 ### Multi-Agent Support
-- **Terminal** - Plain shell sessions powered by libghostty (Metal-accelerated)
+- **Terminal** - Plain shell sessions with native macOS PTYs and libghostty-vt
 - **Claude** - Claude CLI/TUI terminal tabs
 - **OpenCode** - OpenCode CLI/TUI terminal tabs
 - **Git Client** - Built-in Git repository browser
@@ -49,14 +49,10 @@ Use Claude CLI, OpenCode, or plain terminal sessions in a clean tabbed interface
 - Empty workspaces retarget to new directories automatically
 - Split view support for side-by-side terminal sessions
 
-### GPU-Accelerated Terminal (libghostty)
-- Terminal rendering powered by [libghostty](https://github.com/ghostty-org/ghostty), the same engine behind the Ghostty terminal
-- Metal-accelerated rendering for smooth, high-performance terminal output
-- Full IME support (input method editor) for CJK and other complex input
-- Reads Ghostty's standard config files (`~/.config/ghostty/config`) for terminal customization
-- Proper keyboard, mouse, scroll, and force-touch event forwarding
-- Clipboard integration and cursor shape updates
-- Renderer health monitoring and window occlusion throttling
+### Native Terminal
+- Terminal emulation uses the official [libghostty-vt](https://lib.ghostty.org/vt/index.html) library. SlothyTerminal owns the PTY and AppKit rendering.
+- Terminal tabs support keyboard and mouse input, IME composition, scrollback, selection, and clipboard integration.
+- Appearance is configured in SlothyTerminal. Ghostty app configuration, custom shaders, and Kitty image rendering are currently unsupported. Terminal programs can write plain text to the clipboard with OSC 52. The terminal does not provide OSC 52 reads.
 
 ### Session Statistics Sidebar
 - Current working directory display
@@ -202,12 +198,10 @@ Access settings via `Cmd+,` or **SlothyTerminal → Settings**.
 
 - Xcode 15.0+
 - macOS 15.0+
-- [Zig](https://ziglang.org/) 0.14+ (`brew install zig`)
-- [Ghostty](https://github.com/ghostty-org/ghostty) source code cloned locally
 
 ### Dependencies
 
-- [libghostty](https://github.com/ghostty-org/ghostty) - GPU-accelerated terminal rendering (Metal) and PTY management via `GhosttyKit.xcframework`
+- [libghostty-vt](https://lib.ghostty.org/vt/installing.html) - VT state and input encoding via the official prebuilt XCFramework, pinned in `Vendor/GhosttyVt/Package.swift`
 - [Sparkle](https://github.com/sparkle-project/Sparkle) - Auto-updates (via Swift Package Manager)
 - [STTextView](https://github.com/krzyzanowskim/STTextView) - AppKit text view backing the built-in file editor (SPM)
 - [SwiftTreeSitter](https://github.com/ChimeHQ/SwiftTreeSitter) + bundled `TreeSitterSwift` / `TreeSitterMarkdown` grammars - syntax highlighting for the editor (SPM)
@@ -221,38 +215,13 @@ git clone https://github.com/maximgorbatyuk/slothy-terminal.git
 cd slothy-terminal
 ```
 
-#### 1. Build GhosttyKit.xcframework
-
-The terminal rendering backend is powered by libghostty, which must be built from the Ghostty source repo. This produces a `GhosttyKit.xcframework` containing the static library and Metal shaders.
-
-```bash
-# Clone ghostty if you haven't already
-git clone https://github.com/ghostty-org/ghostty.git ~/projects/ghostty
-
-# Build the xcframework (takes ~2-3 minutes)
-cd ~/projects/ghostty
-zig build -Dapp-runtime=none -Demit-xcframework -Dxcframework-target=native
-
-# Copy into the SlothyTerminal project root
-cp -R macos/GhosttyKit.xcframework /path/to/slothy-terminal/
-```
-
-> **Note:** If the build fails with a Metal Toolchain error, install it first:
-> ```bash
-> xcodebuild -downloadComponent MetalToolchain
-> ```
-
-You only need to rebuild the xcframework when:
-- You update the Ghostty source (`git pull` in the ghostty repo)
-- You do a fresh clone of SlothyTerminal
-
-#### 2. Open and run
+#### Open and run
 
 ```bash
 open SlothyTerminal.xcodeproj
 ```
 
-Press `Cmd+R` in Xcode to build and run.
+Press `Cmd+R` in Xcode to build and run. Xcode downloads and verifies the pinned Ghostty XCFramework during package resolution.
 
 #### CLI build and test
 
@@ -260,14 +229,14 @@ Press `Cmd+R` in Xcode to build and run.
 # Xcode build
 xcodebuild -project SlothyTerminal.xcodeproj -scheme SlothyTerminal -configuration Debug build
 
-# SwiftPM core validation (does not require the xcframework)
+# SwiftPM core validation
 swift build
 swift test
 ```
 
-The `SwiftPM` GitHub Actions workflow validates this SwiftPM core only. It does not build Ghostty-dependent or other app-only code from the Xcode target.
+The SwiftPM GitHub Actions workflow validates the core. Use Xcode to validate the app and terminal runtime.
 
-If new code is intended to be part of the SwiftPM-covered core and is SwiftPM-compatible, add it to `Package.swift` so it stays covered by `swift build`, `swift test`, and CI. If it depends on the Ghostty/AppKit terminal runtime, or is otherwise app-only, keep it Xcode-only. Concrete Xcode-only examples include `Terminal/GhosttyApp.swift`, `Terminal/GhosttySurfaceView.swift`, `Views/`, and app-only integrations such as Sparkle-backed `Services/UpdateManager.swift`. The `SlothyTerminalLib` target uses an explicit `sources:` list, so SwiftPM-covered non-UI files must be added there manually.
+If new code is intended to be part of the SwiftPM-covered core and is SwiftPM-compatible, add it to the explicit `sources:` list in `Package.swift`. Keep the AppKit terminal runtime in `Terminal/`, `Views/`, and Sparkle-backed `Services/UpdateManager.swift` Xcode-only.
 
 ## Project Structure
 
@@ -280,7 +249,7 @@ Source lives under [`SlothyTerminal/`](SlothyTerminal/). Each subdirectory has a
 | [`Models/`](SlothyTerminal/Models) | Plain value types — `Tab`, `Workspace`, `AppConfig`, `SavedPrompt`, etc. |
 | [`Services/`](SlothyTerminal/Services) | Long-running services and stateless utilities — config, git, usage, logging, scanners. |
 | [`Injection/`](SlothyTerminal/Injection) | Per-tab FIFO queue and live-surface registry for programmatic terminal input. |
-| [`Terminal/`](SlothyTerminal/Terminal) | libghostty C-ABI boundary (`GhosttyApp`, `GhosttySurfaceView`). Xcode-only. |
+| [`Terminal/`](SlothyTerminal/Terminal) | libghostty-vt session, Darwin PTY, AppKit renderer and input handling. Xcode-only. |
 | [`Views/`](SlothyTerminal/Views) | All SwiftUI views — main window, tab bar, sidebars, settings, git client, dialogs. |
 | [`Views/Editor/`](SlothyTerminal/Views/Editor) | File editor tab — STTextView host, tree-sitter highlighting plugin, theme palette, File menu hooks. Xcode-only. |
 | [`Resources/`](SlothyTerminal/Resources) | Build-config JSON, bundled fonts, third-party licences. |
@@ -307,7 +276,7 @@ The release pipeline is driven by `scripts/release.sh`. It is **idempotent on `V
 
 Prerequisites:
 
-- `GhosttyKit.xcframework` present in the project root
+- Xcode access to the pinned build dependencies
 - `.env` with Apple notarization credentials
 - `sparkle-tools/bin/sign_update` installed
 - `gh` CLI authenticated
@@ -352,5 +321,5 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 ## Acknowledgments
 
-- [Ghostty](https://github.com/ghostty-org/ghostty) by Mitchell Hashimoto - GPU-accelerated terminal rendering via libghostty
+- [Ghostty](https://github.com/ghostty-org/ghostty) by Mitchell Hashimoto and contributors for libghostty-vt terminal emulation
 - [Sparkle](https://github.com/sparkle-project/Sparkle) for the update framework
